@@ -27,3 +27,27 @@ it('marks a fully observed unchanged counter as miss',()=>expect(resolveWindow(a
 const fixture={id:99,competition:'Liga',homeTeam:{name:'Time A'},awayTeam:{name:'Time B'}};
 it('prioritizes canonical and then 365 keys',()=>{expect(initialKey({...fixture,sourceIds:{scores365:42,apiFootball:99}})).toBe('42');expect(initialKey({...fixture,eventKey:'apiFootball:99',sourceIds:{scores365:42}})).toBe('apiFootball:99');});
 it('does not collide equal numeric IDs across providers',()=>{expect(initialKey({...fixture,sourceIds:{apiFootball:42}})).toBe('apiFootball:42');expect(sameFixture({...fixture,sourceIds:{scores365:42}},{...fixture,sourceIds:{scores365:43}})).toBe(false);});
+
+it('recovers using only continuous verified observations after an invalid prefix', () => {
+ const history = samples.map((sample, index) => ({...sample, quality: index < 2 ? 'unknown' : 'verified'}));
+ const result = assess('42', history, at(5), start + 5 * 60000);
+ expect(result.ready).toBe(true);
+ expect(result).toEqual(assess('42', history.slice(2), at(5), start + 5 * 60000));
+});
+it('recovers after gaps, source changes and corrections without crossing their boundaries', () => {
+ const valid = samples.slice(2);
+ const prefixes = [
+  [{...samples[0], capturedAt: at(-1)}],
+  [{...samples[1], statsSource: 'api-football'}],
+  [{...samples[1], corners: pair(100)}],
+  [{...samples[1], minute: 90, minuteNumber: 90}],
+ ];
+ for (const prefix of prefixes) {
+  expect(assess('42', [...prefix, ...valid], at(5), start + 5 * 60000))
+   .toEqual(assess('42', valid, at(5), start + 5 * 60000));
+ }
+});
+it('blocks new signals when the latest observation loses verification', () => {
+ const history = [...samples, {...samples[5], capturedAt: at(6), quality: 'unknown'}];
+ expect(assess('42', history, at(6), start + 6 * 60000).ready).toBe(false);
+});
