@@ -74,7 +74,7 @@ it.each([
  expect(rows[0].snapshot_data.attacks.total).toBe(attacks);
  expect(rows[0].snapshot_data.dangerousAttacks.total).toBe(dangerous);
  expect(result.matches[0].engineHistory.at(-1)).toEqual(rows[0].snapshot_data);
- expect(result.matches[0].assessment.modelVersion).toBe('live-heuristic-v3');
+ expect(result.matches[0].assessment.modelVersion).toBe('live-heuristic-v4');
 },30000);
 
 it('coalesces repeated callers across instances without relabeling stale data',async()=>{

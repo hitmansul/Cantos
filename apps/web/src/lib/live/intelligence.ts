@@ -1,5 +1,5 @@
 /** Shared contract: the server evaluates; all consumers display the same versioned result. */
-export const MODEL_VERSION = 'live-heuristic-v3';
+export const MODEL_VERSION = 'live-heuristic-v4';
 export const PROTOCOL_VERSION = 'observed-corner-wall-clock-v2';
 export const MAX_AGE_MS = 180_000;
 export const MAX_GAP_MS = 90_000;
@@ -69,19 +69,39 @@ export function trend(history: Sample[]) {
 export function assess(eventKey: string, history: Sample[], observedAt: string | undefined, now=Date.now()): Assessment {
   const empty=collecting(); const latestAt=Date.parse(observedAt??'');
   if(!Number.isFinite(latestAt)||latestAt>now||now-latestAt>MAX_AGE_MS) return collecting('Leitura desatualizada. Aguardando nova coleta.');
-  const h=analyticalHistory(history,now), latest=h.at(-1);
-  if(!latest||now-Date.parse(latest.capturedAt)>MAX_AGE_MS) return empty;
-  const observations=recentHistory(history,now);
-  for(let i=0;i<observations.length;i++) {
-    const s=observations[i], prev=observations[i-1];
-    if(s.quality!=='verified'||!s.statsSource) return collecting('Cobertura ainda não validada.');
-    if(prev && (s.statsSource!==prev.statsSource || Date.parse(s.capturedAt)-Date.parse(prev.capturedAt)>MAX_GAP_MS || (minuteNumber(s.minute)??0)<(minuteNumber(prev.minute)??0))) return collecting('Histórico descontínuo ou mudança de fonte.');
-    for(const metric of ['corners','shots','dangerousAttacks'] as const) {
-      const a=total(prev?.[metric]),b=total(s[metric]);
-      if(a!==null&&b!==null&&b<a)return collecting('Correção de estatísticas detectada. Aguardando nova janela.');
+  // A new valid segment can recover after a gap, source change or correction.
+  // Never calculate deltas across the boundary that invalidated the old segment.
+  const observations = recentHistory(history, now);
+  let segmentStart = 0;
+  let recoveryReason = empty.explanation;
+  for (let i = 0; i < observations.length; i++) {
+    const sample = observations[i];
+    const previous = observations[i - 1];
+    if (sample.quality !== 'verified' || !sample.statsSource) {
+      segmentStart = i + 1;
+      recoveryReason = 'Cobertura ainda não validada.';
+      continue;
+    }
+    if (!previous || i === segmentStart) continue;
+    const discontinuous = sample.statsSource !== previous.statsSource
+      || Date.parse(sample.capturedAt) - Date.parse(previous.capturedAt) > MAX_GAP_MS
+      || (minuteNumber(sample.minute) ?? 0) < (minuteNumber(previous.minute) ?? 0);
+    const corrected = (['corners', 'shots', 'dangerousAttacks'] as const).some(metric => {
+      const before = total(previous[metric]);
+      const after = total(sample[metric]);
+      return before !== null && after !== null && after < before;
+    });
+    if (discontinuous || corrected) {
+      segmentStart = i;
+      recoveryReason = corrected
+        ? 'Correção de estatísticas detectada. Aguardando nova janela.'
+        : 'Histórico descontínuo ou mudança de fonte.';
     }
   }
-  const t=trend(h); if(t.pace==='insufficient-data')return empty;
+  const h = analyticalHistory(observations.slice(segmentStart), now);
+  const latest = h.at(-1);
+  if (!latest || now - Date.parse(latest.capturedAt) > MAX_AGE_MS) return collecting(recoveryReason);
+  const t=trend(h); if(t.pace==='insufficient-data')return collecting(recoveryReason);
   const corners=total(latest.corners);
   if(corners===null||!Number.isInteger(corners))return collecting('Aguardando contagem de escanteios verificável.');
   const coverage=[latest.corners,latest.shots,latest.dangerousAttacks].filter(p=>total(p)!==null).length;
