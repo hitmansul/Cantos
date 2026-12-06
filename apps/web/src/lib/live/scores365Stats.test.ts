@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
-import { collectScores365Stats, MAX_SCORES365_STATS } from './scores365Stats';
+import { collectScores365Stats, MAX_CONCURRENT_SCORES365_STATS } from './scores365Stats';
 import { NextRequest } from 'next/server';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 const match = (id: number, competition = 'Liga') => ({ id, sourceIds: { scores365: id }, competition,
   homeTeam: { id: id * 10 }, awayTeam: { id: id * 10 + 1 } });
 const response = (id: number) => new Response(JSON.stringify({ games: [{ id }], statistics: [
@@ -25,16 +25,17 @@ it('requests each event separately and retains real zero corners on both fixture
   expect(results.get(2)?.statistics[0].value).toBe('0');
 });
 
-it('bounds requests, deduplicates event IDs and prioritizes followed games and Brasileirão', async () => {
+it('covers every event, deduplicates IDs and prioritizes followed games and Brasileirão', async () => {
   const fetcher = vi.fn(async (url: string) => response(Number(new URL(url).searchParams.get('games'))));
   vi.stubGlobal('fetch', fetcher);
   const matches = Array.from({ length: 25 }, (_, i) => match(i + 1));
   matches[23].competition = 'Brasileirão - Série A';
   const results = await collectScores365Stats([...matches, match(25)], {}, [25]);
-  expect(fetcher).toHaveBeenCalledTimes(MAX_SCORES365_STATS);
+  expect(fetcher).toHaveBeenCalledTimes(25);
+  expect(fetcher.mock.calls.slice(0, 2).map(([url]) => Number(new URL(url).searchParams.get('games')))).toEqual([25, 24]);
   expect(results.has(25)).toBe(true);
   expect(results.has(24)).toBe(true);
-  expect(results.has(23)).toBe(false);
+  expect(results.has(23)).toBe(true);
 });
 
 it('isolates errors and absent statistics without manufacturing zero counters', async () => {
@@ -89,4 +90,38 @@ it('forwards canonical pending events and followed 365 IDs to statistics selecti
   await GET(new NextRequest('https://test.invalid/api/live/corners-fast?follow=4632667&required=scores365:123,apiFootball:456'));
   const url = new URL(String(fetcher.mock.calls[0][0]));
   expect(url.searchParams.get('priority')).toBe('123,4632667');
+});
+
+it('limits concurrent requests while draining the complete queue', async () => {
+  let active = 0, peak = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
+    return response(Number(new URL(url).searchParams.get('games')));
+  }));
+  const results = await collectScores365Stats(Array.from({length: 40}, (_, i) => match(i + 1)), {});
+  expect(peak).toBe(MAX_CONCURRENT_SCORES365_STATS);
+  expect(active).toBe(0);
+  expect(results.size).toBe(40);
+});
+it('returns partial coverage at the deadline without starting more requests', async () => {
+  vi.useFakeTimers();
+  const fetcher = vi.fn(async (url: string) => {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    return response(Number(new URL(url).searchParams.get('games')));
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const pending = collectScores365Stats(Array.from({length: 100}, (_, i) => match(i + 1)), {});
+  await vi.advanceTimersByTimeAsync(6000);
+  const results = await pending;
+  expect(fetcher).toHaveBeenCalledTimes(72);
+  expect(results.size).toBe(72);
+});
+it('stops dispatching queued requests after the provider rate limits a worker', async () => {
+  const fetcher = vi.fn(async () => new Response('{}', {status: 429}));
+  vi.stubGlobal('fetch', fetcher);
+  const results = await collectScores365Stats(Array.from({length: 40}, (_, i) => match(i + 1)), {});
+  expect(fetcher).toHaveBeenCalledTimes(MAX_CONCURRENT_SCORES365_STATS);
+  expect(results.size).toBe(0);
 });
