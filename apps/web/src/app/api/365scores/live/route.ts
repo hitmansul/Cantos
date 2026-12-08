@@ -7,7 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { collectScores365Stats, type Scores365Statistic } from '@/lib/live/scores365Stats';
 import { sameFixture } from '@/lib/live/identity';
-import { estimateFromMatchEvents, estimateFromApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
+import { estimateFromScores365Detail, estimateFromApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
 import { apiFootballGet } from '../../utils/apiFootball';
 
 interface LiveMatch {
@@ -789,7 +789,7 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
     if (!detail.game) return undefined;
 
     const aggregate = calculateStoppageFromActualPlayTime(detail.game.actualPlayTime, currentPeriod);
-    const signals = estimateFromMatchEvents(detail.game.events);
+    let messages: PlayByPlayMessage[] = [];
     const feedURL = detail.game.playByPlay?.feedURL;
     let detailed: StoppageInfo | undefined;
     if (feedURL) {
@@ -797,7 +797,8 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
         const playByPlayRes = await fetchWithTimeout(feedURL, { headers: SCORES365_HEADERS, cache: 'no-store' });
         if (playByPlayRes.ok) {
           const playByPlay = (await playByPlayRes.json()) as { Messages?: PlayByPlayMessage[] };
-          detailed = calculateStoppageInfo(playByPlay.Messages ?? []);
+          if (Array.isArray(playByPlay.Messages)) messages = playByPlay.Messages;
+          detailed = calculateStoppageInfo(messages);
         }
       } catch (err) {
         console.warn('[live/365scores/stoppage-feed] error:', gameId, err);
@@ -808,7 +809,7 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
     const source = detailed?.source ?? aggregate?.source;
     return {
       stoppage: merged && source ? stoppageInfoFromPeriods(merged, source, 'calculated-stoppage') : undefined,
-      signals,
+      signals: estimateFromScores365Detail(detail.game.events, messages),
     };
   } catch (err) {
     console.warn('[live/365scores/stoppage] error:', gameId, err);

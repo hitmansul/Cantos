@@ -223,12 +223,19 @@ it('prioritizes a late match outside the provider’s first twelve and replays i
     const url = new URL(String(input));
     if (url.pathname === '/web/games/') return Response.json({games});
     if (url.pathname === '/web/game/stats/') return response(Number(url.searchParams.get('games')));
-    if (url.pathname === '/web/game/') return Response.json({game:{events:
-      Number(url.searchParams.get('gameId')) === id ? [
+    if (url.pathname === '/web/game/') return Response.json({game:
+      Number(url.searchParams.get('gameId')) === id ? {playByPlay:{feedURL:'https://test.invalid/ceramica-feed'},events:[
         event(6,1000,'Substitution'), event(72,3,'Cartão Vermelho'),
         ...[77,77,81,81,87,88,88].map(min => event(min,1000,'Substitution')),
-      ] : [],
-    }});
+      ]} : {events:[]},
+    });
+    if (url.pathname === '/ceramica-feed') return Response.json({Messages:[
+      {Period:'2', Timeline:'76', LastModified:'2026-12-08T19:44:46Z', Comment:'Delay in match because of an injury (Ceramica Cleopatra).'},
+      {Period:'2', Timeline:'76', LastModified:'2026-12-08T19:44:51Z', Comment:'Delay over. They are ready to continue.'},
+      {Period:'2', Timeline:'64', LastModified:'2026-12-08T19:31:57Z', Comment:'Delay in match because of an injury (Al Mokawloon).'},
+      {Period:'1', Timeline:'25', LastModified:'2026-12-08T18:25:30Z', Comment:'Delay in match for a drinks break.'},
+      {Period:'1', Timeline:'25', LastModified:'2026-12-08T19:09:12Z', Comment:'Delay over. They are ready to continue.'},
+    ]});
     return new Response('{}',{status:503});
   });
   vi.stubGlobal('fetch',fetcher);
@@ -236,8 +243,11 @@ it('prioritizes a late match outside the provider’s first twelve and replays i
   const result = await (await GET(new NextRequest('https://test.invalid/api/365scores/live'))).json();
   expect(result.matches.map((m:{id:number}) => m.id)).toEqual(games.map(m => m.id));
   expect(result.matches.at(-1)).toMatchObject({id,stoppageCoverage:'detail-received',
-    stoppageSignals:{firstHalf:{estimatedMinutes:1},secondHalf:{estimatedMinutes:3,events:[
+    stoppageSignals:{firstHalf:{estimatedMinutes:2,events:[{timeline:'6′'},{timeline:'25′',reason:'Pausa para hidratação'}]},
+    secondHalf:{estimatedMinutes:5,events:[
+      {timeline:'64′',reason:'Atendimento médico'},
       {timeline:'72′',reason:'Expulsão'},
+      {timeline:'76′',reason:'Atendimento médico'},
       ...[77,81,87,88].map(min => ({timeline:`${min}′`,reason:'Substituição'})),
     ]}},
   });
