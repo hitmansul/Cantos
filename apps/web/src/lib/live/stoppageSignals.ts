@@ -3,7 +3,7 @@ export type StoppageHalf = 'firstHalf' | 'secondHalf';
 export type StoppageSignal = {
   timeline: string;
   reason: string;
-  category: 'substitution' | 'goal' | 'var' | 'dismissal' | 'medical';
+  category: 'substitution' | 'goal' | 'var' | 'dismissal' | 'medical' | 'hydration';
 };
 type Event = {
   gameTime?: number;
@@ -27,6 +27,7 @@ function classify(event: Event): Omit<StoppageSignal, 'timeline'> | undefined {
   if (/^(cartao vermelho|red card|tarjeta roja|second yellow card|segundo cartao amarelo)$/.test(name)) {
     return { category: 'dismissal', reason: 'Expulsão' };
   }
+  if (name === 'drinks break') return { category: 'hydration', reason: 'Pausa para hidratação' };
   if (/^(atendimento medico|medical stoppage|medical treatment)$/.test(name)) {
     return { category: 'medical', reason: 'Atendimento médico' };
   }
@@ -56,7 +57,7 @@ export function estimateFromMatchEvents(events: unknown): StoppageSignals {
   // Uncalibrated model weights, not observed durations. Count only the largest weight
   // within each recorded minute, so multiple changes/the same incident don't inflate it.
   const weight: Record<StoppageSignal['category'], number> = {
-    substitution: 1, goal: 1, dismissal: 1, var: 2, medical: 2,
+    substitution: 1, goal: 1, dismissal: 1, var: 2, medical: 2, hydration: 2,
   };
   for (const half of ['firstHalf', 'secondHalf'] as const) {
     const selected = rows.filter(row => row.half === half);
@@ -68,6 +69,27 @@ export function estimateFromMatchEvents(events: unknown): StoppageSignals {
   return result;
 }
 
+
+/**
+ * The 365Scores narrative reports delays using these English phrases even with pt-BR
+ * requested. Its LastModified can be revised or out of order: use the event minute and
+ * reason only; do not turn the time between messages into an observed duration.
+ */
+export function estimateFromScores365Detail(events: unknown, messages: unknown): StoppageSignals {
+  const rows: unknown[] = Array.isArray(events) ? [...events] : [];
+  if (Array.isArray(messages)) for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    const comment = normalize(message.Comment);
+    const name = /^delay in match because of an injury(?:[ .]|$)/.test(comment) ? 'Medical stoppage'
+      : /^delay in match for a drinks break(?:[ .]|$)/.test(comment) ? 'Drinks break' : null;
+    const timeline = /^(\d{1,2})(?:\+(\d{1,2}))?['′]?$/.exec(String(message.Timeline ?? '').trim());
+    if (!name || !timeline) continue;
+    const minute = Number(timeline[1]);
+    if (message.Period !== (minute <= 45 ? '1' : '2')) continue;
+    rows.push({gameTime:minute,addedTime:Number(timeline[2] ?? 0),eventType:{name}});
+  }
+  return estimateFromMatchEvents(rows);
+}
 
 /** Reuse events embedded in the existing live fixtures response; no per-match requests. */
 export function estimateFromApiFootballEvents(events: unknown): StoppageSignals {
