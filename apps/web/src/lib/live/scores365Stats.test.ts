@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { collectScores365Stats, MAX_CONCURRENT_SCORES365_STATS } from './scores365Stats';
 import { NextRequest } from 'next/server';
 
-afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 const match = (id: number, competition = 'Liga') => ({ id, sourceIds: { scores365: id }, competition,
   homeTeam: { id: id * 10 }, awayTeam: { id: id * 10 + 1 } });
 const response = (id: number) => new Response(JSON.stringify({ games: [{ id }], statistics: [
@@ -165,4 +165,46 @@ it('reuses the existing bounded detail requests for event estimates without inve
   expect(result.matches[2].periodStoppage.secondHalf.incidents[0]).not.toHaveProperty('durationMs');
   expect(result.matches.at(-1).stoppageCoverage).toBe('detail-not-requested');
   expect(fetcher.mock.calls.filter(([url])=>new URL(String(url)).pathname==='/web/game/')).toHaveLength(12);
+});
+
+it('fills only the missing half from the existing API-Football live response for the same fixture', async () => {
+  vi.resetModules();
+  vi.stubEnv('API_FOOTBALL_KEY','unit-test-key');
+  const kickoff = '2026-12-07T20:00:00Z';
+  const fetcher = vi.fn(async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/web/games/') return new Response(JSON.stringify({games:[{
+      id:20,sportId:1,statusGroup:3,gameTime:78,startTime:kickoff,
+      competitionDisplayName:'Liga (Brasil)',
+      homeCompetitor:{id:200,name:'Casa'},awayCompetitor:{id:201,name:'Fora'},
+    }]}));
+    if (url.pathname === '/web/game/stats/') return response(Number(url.searchParams.get('games')));
+    if (url.pathname === '/web/game/') return new Response(JSON.stringify({game:{events:[{gameTime:26,eventType:{id:1000,name:'Substitution'}}]}}));
+    if (url.pathname === '/fixtures') return new Response(JSON.stringify({response:[{
+      fixture:{id:30,date:kickoff,status:{elapsed:78,short:'2H'}},
+      teams:{home:{id:300,name:'Casa'},away:{id:301,name:'Fora'}},
+      league:{id:100,name:'Liga',country:'Brasil'},goals:{home:0,away:0},
+      events:[{time:{elapsed:26,extra:null},type:'Subst',detail:'Substitution 1'},
+        {time:{elapsed:64,extra:null},type:'Var',detail:'Goal cancelled'},
+        {time:{elapsed:65,extra:null},type:'Card',detail:'Yellow Card'},
+        {time:{elapsed:70,extra:null},type:'Goal',detail:'Missed Penalty'}],
+    }]}));
+    return new Response('{}',{status:503});
+  });
+  vi.stubGlobal('fetch',fetcher);
+  const {GET} = await import('@/app/api/365scores/live/route');
+  const result = await (await GET(new NextRequest('https://test.invalid/api/365scores/live'))).json();
+  expect(result.matches).toHaveLength(1);
+  const [game] = result.matches;
+  expect(game.sourceIds).toEqual({scores365:20,apiFootball:30});
+  expect(game.stoppageSignals.firstHalf.events).toHaveLength(1);
+  expect(game.stoppageSignals.firstHalf.source).toBeUndefined();
+  expect(game.stoppageSignals.secondHalf).toMatchObject({source:'API-Football',estimatedMinutes:1,events:[{
+    timeline:'64′',reason:'Gol anulado (VAR)',category:'var',
+  }]});
+  expect(game.stoppageSignals.secondHalf.events).toHaveLength(1);
+  expect(game.stoppageSignals.secondHalf.events[0]).not.toHaveProperty('durationMs');
+  expect(game.periodStoppage).toBeUndefined();
+  expect(fetcher.mock.calls.filter(([url])=>new URL(String(url)).pathname==='/fixtures')).toHaveLength(1);
+  expect(fetcher.mock.calls.some(([url])=>new URL(String(url)).pathname==='/fixtures/events')).toBe(false);
 });

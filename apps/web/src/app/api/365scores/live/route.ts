@@ -7,7 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { collectScores365Stats, type Scores365Statistic } from '@/lib/live/scores365Stats';
 import { sameFixture } from '@/lib/live/identity';
-import { estimateFromMatchEvents, type StoppageSignals } from '@/lib/live/stoppageSignals';
+import { estimateFromMatchEvents, estimateFromApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
 import { apiFootballGet } from '../../utils/apiFootball';
 
 interface LiveMatch {
@@ -122,6 +122,7 @@ interface PlayByPlayMessage {
 }
 
 interface ApiFootballLiveFixture {
+  events?: unknown;
   fixture: {
     date?: string;
     id: number;
@@ -260,7 +261,7 @@ function mergeMatch(base: LiveMatch, incoming: LiveMatch): LiveMatch {
     statsObservedAt: stats.statsObservedAt,
     stoppage: base.stoppage ?? incoming.stoppage,
     periodStoppage: mergePeriodStoppage(base.periodStoppage, incoming.periodStoppage),
-    stoppageSignals: base.stoppageSignals ?? incoming.stoppageSignals,
+    stoppageSignals: fillMissingStoppageHalves(base.stoppageSignals, incoming.stoppageSignals),
     stoppageCoverage: base.stoppageCoverage ?? incoming.stoppageCoverage,
     sourceIds: {
       ...base.sourceIds,
@@ -1050,6 +1051,7 @@ async function fetchFromApiFootball(): Promise<LiveMatch[]> {
         competitionId: item.league.id,
         source: 'api-football',
         sourceIds: { apiFootball: item.fixture.id },
+        stoppageSignals: estimateFromApiFootballEvents(item.events),
         stoppage: announcedAddedTime,
         periodStoppage: announcedAddedTime?.periods,
       };

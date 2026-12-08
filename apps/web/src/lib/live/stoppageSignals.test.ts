@@ -25,3 +25,18 @@ it('does not invent an estimate from empty or unsupported events', () => {
  expect(estimateFromMatchEvents(undefined)).toEqual({});
  expect(estimateFromMatchEvents([event(22,'Cartão Amarelo'),event(35,'Pênalti perdido'),event(35,'Possível VAR'),null])).toEqual({});
 });
+
+it('uses only explicitly supported API-Football events and respects halftime', async () => {
+ const {estimateFromApiFootballEvents} = await import('./stoppageSignals');
+ const data=estimateFromApiFootballEvents([
+   {time:{elapsed:45,extra:2},type:'Subst'},
+   {time:{elapsed:89},type:'Card',detail:'Second Yellow card'},
+   {time:{elapsed:90,extra:3},type:'Var',detail:'Goal cancelled'},
+   {time:{elapsed:89},type:'Goal',detail:'Missed Penalty'},
+   {time:{elapsed:89},type:'Card',detail:'Yellow Card'},
+ ]);
+ expect(data.firstHalf?.events[0].timeline).toBe('45+2′');
+ expect(data.secondHalf?.events.map(e=>e.reason)).toEqual(['Expulsão','Gol anulado (VAR)']);
+ expect(data.secondHalf?.source).toBe('API-Football');
+ expect(estimateFromApiFootballEvents([{time:{elapsed:70},type:'Card',detail:'Yellow Card'}])).toEqual({});
+});
