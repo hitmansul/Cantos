@@ -96,7 +96,7 @@ export function CornerAgent() {
               {detectedIncidents.length > 0
                 ? <ul aria-label="Paradas registradas" className="mt-2 space-y-2">{detectedIncidents.map((incident, i) => <li key={`${incident.startAt ?? i}-${i}`} className="rounded border p-2">{incident.timeline?.trim() || 'Minuto não informado'} · {incident.reason?.trim() || 'Motivo não informado'} · {incident.endAt ? duration(incident.durationMs) : 'Duração não informada (fim não confirmado)'}</li>)}</ul>
                 : <p className="mt-2 text-muted-foreground">{noDetails}</p>}
-              {signals && <><p className="mt-2 text-muted-foreground">Eventos relacionados a paradas, sem duração confirmada:</p>
+              {signals && <><p className="mt-2 text-muted-foreground">Eventos relacionados a paradas, sem duração confirmada{signals.source ? ' (' + signals.source + ')' : ''}:</p>
                 <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map(event => <li key={`${event.timeline}-${event.category}`}>{event.timeline} · {event.reason} · Duração não informada</li>)}</ul></>}
             </div>;
           })}

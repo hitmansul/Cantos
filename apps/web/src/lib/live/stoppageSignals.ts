@@ -11,7 +11,7 @@ type Event = {
   gameTimeDisplay?: string;
   eventType?: { id?: number; name?: string; subTypeName?: string };
 };
-export type StoppageSignals = Partial<Record<StoppageHalf, { events: StoppageSignal[]; estimatedMinutes: number }>>;
+export type StoppageSignals = Partial<Record<StoppageHalf, { events: StoppageSignal[]; estimatedMinutes: number; source?: 'API-Football' }>>;
 const normalize = (s: unknown) => typeof s === 'string' ? s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim() : '';
 
 function classify(event: Event): Omit<StoppageSignal, 'timeline'> | undefined {
@@ -64,6 +64,40 @@ export function estimateFromMatchEvents(events: unknown): StoppageSignals {
     const buckets = new Map<string, number>();
     for (const { signal } of selected) buckets.set(signal.timeline, Math.max(buckets.get(signal.timeline) ?? 0, weight[signal.category]));
     result[half] = { events: selected.map(row => row.signal), estimatedMinutes: Math.ceil([...buckets.values()].reduce((sum, n) => sum+n, 0) / 2) };
+  }
+  return result;
+}
+
+
+/** Reuse events embedded in the existing live fixtures response; no per-match requests. */
+export function estimateFromApiFootballEvents(events: unknown): StoppageSignals {
+  if (!Array.isArray(events)) return {};
+  const normalized = events.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const { type, detail, time } = entry as {type?: unknown; detail?: unknown; time?: {elapsed?: unknown; extra?: unknown}};
+    const kind = normalize(type), description = normalize(detail);
+    const name = kind === 'subst' ? 'Substitution'
+      : kind === 'var' ? (/^(goal cancelled|goal disallowed)$/.test(description) ? 'Gol anulado' : 'VAR')
+      : kind === 'goal' && /^(normal goal|own goal|penalty)$/.test(description) ? 'Goal'
+      : kind === 'card' && /^(red card|second yellow card)$/.test(description) ? description : null;
+    if (!name) return [];
+    return [{gameTime: time?.elapsed, addedTime: time?.extra, eventType:{name, subTypeName: kind === 'var' ? 'VAR' : undefined}}];
+  });
+  const estimates = estimateFromMatchEvents(normalized);
+  for (const half of ['firstHalf', 'secondHalf'] as const) {
+    const value = estimates[half];
+    if (value) value.source = 'API-Football';
+  }
+  return estimates;
+}
+
+/** Fill a missing half without mixing providers or counting the same event twice. */
+export function fillMissingStoppageHalves(primary?: StoppageSignals, fallback?: StoppageSignals): StoppageSignals | undefined {
+  if (!primary) return fallback;
+  if (!fallback) return primary;
+  const result = {...primary};
+  for (const half of ['firstHalf', 'secondHalf'] as const) {
+    if (!result[half] && fallback[half]) result[half] = fallback[half];
   }
   return result;
 }

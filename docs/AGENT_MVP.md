@@ -10,7 +10,7 @@ Todas as partidas descobertas entram na lista. A busca detalhada de estatística
 
 Expulsões são alertas visuais separados, com identidade estável por partida e contagem, baseados em estatísticas recentes de cartões vermelhos. Não alteram a pontuação de escanteios. Não há push, SMS ou WhatsApp nesta versão.
 
-As previsões de acréscimos e incidentes existentes são mantidos por tempo, com minuto, motivo e duração quando fornecidos. Relógios 45+N/90+N e campos extra ambíguos não são mais tratados como anúncios oficiais. Sem fonte explícita validada, o acréscimo oficial fica sem confirmação. Na ausência de duração medida, eventos explícitos podem gerar uma estimativa de baixa confiança; eventos não comprovam a duração de cada parada.
+As previsões de acréscimos e incidentes existentes são mantidos por tempo, com minuto, motivo e duração quando fornecidos. Relógios 45+N/90+N e campos extra ambíguos não são mais tratados como anúncios oficiais. Sem fonte explícita validada, o acréscimo oficial fica sem confirmação. Na ausência de duração medida, eventos explícitos podem gerar uma estimativa de baixa confiança; eventos não comprovam a duração de cada parada. Para um tempo sem eventos da fonte principal, são aproveitados eventos da API-Football já presentes na consulta de jogos ao vivo, somente quando a identidade da partida coincide; nenhuma consulta adicional é feita.
 
 Bet365 internacional permanece indisponível até validar cobertura e acesso. Nenhuma odd ou país é presumido.
 
