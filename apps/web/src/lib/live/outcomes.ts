@@ -11,7 +11,10 @@ export function resolveWindow(start:string,before:number,source:string,samples:O
   for(const s of [...samples].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))){
     const at=Date.parse(s.at);
     if(!Number.isFinite(at)||at<=begin||at>now)continue;
-    if(s.source!==source||s.quality!=='verified'||s.corners===null||!Number.isInteger(s.corners)||s.corners<previousCorners||at-previousAt>MAX_GAP_MS)return{outcome:'inconclusive',reason:'coverage-gap-or-source-correction'};
+    if(at-previousAt>MAX_GAP_MS)return{outcome:'inconclusive',reason:'observation-gap'};
+    if(s.quality!=='verified'||s.corners===null||!Number.isInteger(s.corners))return{outcome:'inconclusive',reason:'unverified-observation'};
+    if(s.source!==source)return{outcome:'inconclusive',reason:'source-changed'};
+    if(s.corners<previousCorners)return{outcome:'inconclusive',reason:'counter-corrected'};
     if(s.corners>before){
       return at<=end?{outcome:'hit',reason:'increase-observed-inside-window',observedAt:s.at}:{outcome:'inconclusive',reason:'increase-straddles-deadline',observedAt:s.at};
     }
