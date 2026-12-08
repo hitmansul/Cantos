@@ -1,4 +1,5 @@
 import { type Assessment, nullable } from './intelligence';
+import type { StoppageSignals } from './stoppageSignals';
 
 export type Incident = { reason?: string; timeline?: string; durationMs?: number; startAt?: string; endAt?: string };
 export type Period = { totalStoppedMinutes?: number | null; predictedAddedMinutes?: number | null; incidents?: Incident[] };
@@ -9,6 +10,8 @@ export type AgentMatch = {
   liveStats?: { key?: string; label?: string; home?: string | number; away?: string | number }[];
   stoppage?: { periods?: { firstHalf?: Period; secondHalf?: Period } };
   periodStoppage?: { firstHalf?: Period; secondHalf?: Period };
+  stoppageSignals?: StoppageSignals;
+  stoppageCoverage?: 'detail-received' | 'detail-unavailable' | 'detail-not-requested';
 };
 const fresh = (value: string | undefined, now: number) => {
   const time = Date.parse(value ?? '');

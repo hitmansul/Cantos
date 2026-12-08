@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { collectScores365Stats, type Scores365Statistic } from '@/lib/live/scores365Stats';
 import { sameFixture } from '@/lib/live/identity';
+import { estimateFromMatchEvents, type StoppageSignals } from '@/lib/live/stoppageSignals';
 import { apiFootballGet } from '../../utils/apiFootball';
 
 interface LiveMatch {
@@ -31,12 +32,14 @@ interface LiveMatch {
   };
   stoppage?: StoppageInfo;
   periodStoppage?: PeriodStoppageInfo;
+  stoppageSignals?: StoppageSignals;
+  stoppageCoverage?: 'detail-received' | 'detail-unavailable' | 'detail-not-requested';
 }
 
 interface StoppageIncident {
   startAt: string;
   endAt?: string;
-  durationMs: number;
+  durationMs?: number;
   reason: string;
   period?: PeriodKey;
   rawPeriod?: string;
@@ -91,7 +94,7 @@ interface Scores365Game {
   awayCompetitor?: { id?: number; name?: string; score?: number; sportId?: number; countryId?: number };
   actualPlayTime?: Scores365ActualPlayTime;
   gameTimeDisplay?: string;
-  preciseGameTime?: string;
+  preciseGameTime?: string | { minutes?: number; seconds?: number };
 }
 
 interface Scores365ActualPlayTime {
@@ -257,6 +260,8 @@ function mergeMatch(base: LiveMatch, incoming: LiveMatch): LiveMatch {
     statsObservedAt: stats.statsObservedAt,
     stoppage: base.stoppage ?? incoming.stoppage,
     periodStoppage: mergePeriodStoppage(base.periodStoppage, incoming.periodStoppage),
+    stoppageSignals: base.stoppageSignals ?? incoming.stoppageSignals,
+    stoppageCoverage: base.stoppageCoverage ?? incoming.stoppageCoverage,
     sourceIds: {
       ...base.sourceIds,
       ...incoming.sourceIds,
@@ -440,7 +445,8 @@ function calculateStoppageFromActualPlayTime(
 
   const predictedAddedMs = Math.round(totalStoppedMs * 0.8);
   const targetPeriod = period ?? (totalElapsedMs > 45 * 60_000 ? 'secondHalf' : 'firstHalf');
-  if (targetPeriod === 'secondHalf' && totalElapsedMs > 50 * 60_000) {
+  // This provider clock can be cumulative after halftime; don't assign it to the second half.
+  if (targetPeriod === 'secondHalf') {
     return undefined;
   }
 
@@ -710,8 +716,10 @@ function calculateStoppageInfo(messages: PlayByPlayMessage[]): StoppageInfo | un
     }
 
     if (openIncident && hasTerm(comment, STOPPAGE_END_TERMS)) {
+      const endPeriod = periodFromRawPeriod(entry.message.Period, entry.message.Timeline);
+      const samePeriod = openIncident.period && endPeriod === openIncident.period;
       const durationMs = entry.timestamp - openIncident.startMs;
-      if (durationMs >= STOPPAGE_MIN_DURATION_MS && durationMs <= STOPPAGE_MAX_OPEN_DURATION_MS) {
+      if (samePeriod && durationMs > 0 && durationMs <= STOPPAGE_MAX_OPEN_DURATION_MS) {
         incidents.push({
           startAt: openIncident.startAt,
           endAt: new Date(entry.timestamp).toISOString(),
@@ -726,32 +734,28 @@ function calculateStoppageInfo(messages: PlayByPlayMessage[]): StoppageInfo | un
     }
   }
 
-  if (openIncident) {
-    const durationMs = Math.min(Date.now() - openIncident.startMs, STOPPAGE_MAX_OPEN_DURATION_MS);
-    if (durationMs >= STOPPAGE_MIN_DURATION_MS) {
-      incidents.push({
-        startAt: openIncident.startAt,
-        durationMs,
-        reason: openIncident.reason,
-        period: openIncident.period,
-        rawPeriod: openIncident.rawPeriod,
-        timeline: openIncident.timeline,
-      });
-    }
+  if (openIncident?.period) {
+    // Without a verified return, do not extrapolate downtime from the wall clock.
+    incidents.push({
+      startAt: openIncident.startAt,
+      reason: openIncident.reason,
+      period: openIncident.period,
+      rawPeriod: openIncident.rawPeriod,
+      timeline: openIncident.timeline,
+    });
   }
 
   const periods = emptyPeriodStoppage();
   (['firstHalf', 'secondHalf'] as const).forEach((period) => {
     const periodIncidents = incidents.filter((incident) => incident.period === period);
-    const totalStoppedMs = periodIncidents.reduce((sum, incident) => sum + incident.durationMs, 0);
-    if (totalStoppedMs <= 0) return;
-
-    const predictedAddedMs = Math.round(totalStoppedMs * 0.8);
+    if (!periodIncidents.length) return;
+    const totalStoppedMs = periodIncidents.reduce((sum, incident) => sum + (incident.durationMs ?? 0), 0) || null;
+    const predictedAddedMs = totalStoppedMs === null ? null : Math.round(totalStoppedMs * 0.8);
     periods[period] = {
       totalStoppedMs,
-      totalStoppedMinutes: toRoundedMinutes(totalStoppedMs),
+      totalStoppedMinutes: totalStoppedMs === null ? null : toRoundedMinutes(totalStoppedMs),
       predictedAddedMs,
-      predictedAddedMinutes: toRoundedMinutes(predictedAddedMs),
+      predictedAddedMinutes: predictedAddedMs === null ? null : toRoundedMinutes(predictedAddedMs),
       actualAddedMinutes: null,
       source: '365scores-sportradar',
       kind: 'calculated-stoppage',
@@ -762,14 +766,14 @@ function calculateStoppageInfo(messages: PlayByPlayMessage[]): StoppageInfo | un
   return stoppageInfoFromPeriods(periods, '365scores-sportradar', 'calculated-stoppage');
 }
 
-async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null): Promise<StoppageInfo | undefined> {
+async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null): Promise<{
+  stoppage?: StoppageInfo;
+  signals?: StoppageSignals;
+} | undefined> {
   try {
     const detailRes = await fetchWithTimeout(
       `https://webws.365scores.com/web/game/?appTypeId=5&langId=31&gameId=${gameId}`,
-      {
-        headers: SCORES365_HEADERS,
-        cache: 'no-store',
-      }
+      { headers: SCORES365_HEADERS, cache: 'no-store' }
     );
 
     if (!detailRes.ok) return undefined;
@@ -777,111 +781,55 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
     const detail = (await detailRes.json()) as {
       game?: {
         actualPlayTime?: Scores365ActualPlayTime;
-        gameTimeDisplay?: string;
-        preciseGameTime?: string;
-        statusText?: string;
-        playByPlay?: {
-          feedURL?: string;
-        };
+        playByPlay?: { feedURL?: string };
+        events?: unknown;
       };
     };
+    if (!detail.game) return undefined;
 
-    const fromActualPlayTime = calculateStoppageFromActualPlayTime(
-      detail.game?.actualPlayTime,
-      currentPeriod
-    );
-
-    // Prioriza o relógio detalhado da 365Scores. Exemplo real: "46:41 +6".
-    const clockCandidates = [
-      detail.game?.preciseGameTime,
-      detail.game?.gameTimeDisplay,
-      detail.game?.statusText,
-    ].filter((value): value is string => Boolean(value));
-
-    const announcedFromClock = clockCandidates
-      .map((value) =>
-        calculateAnnouncedAddedTime(
-          parseAddedTimeMinutes(value),
-          '365scores-announced-added-time',
-          'Acréscimo sinalizado no relógio da 365Scores.',
-          value,
-          currentPeriod
-        )
-      )
-      .find((value): value is StoppageInfo => Boolean(value));
-
-    const feedURL = detail.game?.playByPlay?.feedURL;
-    if (!feedURL) {
-      if (fromActualPlayTime?.periods || announcedFromClock?.periods) {
-        const mergedPeriods = mergePeriodStoppage(
-          announcedFromClock?.periods,
-          fromActualPlayTime?.periods
-        );
-        return mergedPeriods
-          ? stoppageInfoFromPeriods(
-              mergedPeriods,
-              fromActualPlayTime?.source ?? announcedFromClock?.source ?? '365scores-announced-added-time',
-              fromActualPlayTime ? 'calculated-stoppage' : 'announced-added-time'
-            )
-          : fromActualPlayTime ?? announcedFromClock;
+    const aggregate = calculateStoppageFromActualPlayTime(detail.game.actualPlayTime, currentPeriod);
+    const signals = estimateFromMatchEvents(detail.game.events);
+    const feedURL = detail.game.playByPlay?.feedURL;
+    let detailed: StoppageInfo | undefined;
+    if (feedURL) {
+      try {
+        const playByPlayRes = await fetchWithTimeout(feedURL, { headers: SCORES365_HEADERS, cache: 'no-store' });
+        if (playByPlayRes.ok) {
+          const playByPlay = (await playByPlayRes.json()) as { Messages?: PlayByPlayMessage[] };
+          detailed = calculateStoppageInfo(playByPlay.Messages ?? []);
+        }
+      } catch (err) {
+        console.warn('[live/365scores/stoppage-feed] error:', gameId, err);
       }
-      return fromActualPlayTime ?? announcedFromClock;
     }
 
-    const playByPlayRes = await fetchWithTimeout(feedURL, {
-      headers: SCORES365_HEADERS,
-      cache: 'no-store',
-      signal: AbortSignal.timeout(8_000),
-    });
-
-    if (!playByPlayRes.ok) return fromActualPlayTime ?? announcedFromClock;
-
-    const playByPlay = (await playByPlayRes.json()) as { Messages?: PlayByPlayMessage[] };
-    const fromPlayByPlay = calculateStoppageInfo(playByPlay.Messages ?? []);
-
-    const mergedPeriods = mergePeriodStoppage(
-      announcedFromClock?.periods,
-      mergePeriodStoppage(fromPlayByPlay?.periods, fromActualPlayTime?.periods)
-    );
-
-    if (mergedPeriods) {
-      const hasCalculated = Boolean(fromPlayByPlay || fromActualPlayTime);
-      return stoppageInfoFromPeriods(
-        mergedPeriods,
-        fromPlayByPlay?.source ?? fromActualPlayTime?.source ?? announcedFromClock?.source ?? '365scores-announced-added-time',
-        hasCalculated ? 'calculated-stoppage' : 'announced-added-time'
-      );
-    }
-
-    return fromPlayByPlay ?? fromActualPlayTime ?? announcedFromClock;
+    const merged = mergePeriodStoppage(detailed?.periods, aggregate?.periods);
+    const source = detailed?.source ?? aggregate?.source;
+    return {
+      stoppage: merged && source ? stoppageInfoFromPeriods(merged, source, 'calculated-stoppage') : undefined,
+      signals,
+    };
   } catch (err) {
-    console.warn('[live/365scores/stoppage] error:', err);
+    console.warn('[live/365scores/stoppage] error:', gameId, err);
     return undefined;
   }
 }
 
 async function enrichWithStoppage(matches: LiveMatch[]): Promise<LiveMatch[]> {
-  const enrichedMatches = [...matches];
-  const limit = Math.min(enrichedMatches.length, MAX_STOPPAGE_ENRICHMENT);
-
-  await Promise.all(
-    enrichedMatches.slice(0, limit).map(async (match, index) => {
-      const currentPeriod = inferPeriodFromMinute(match.minute, match.statusText);
-      const stoppage = await fetchStoppageInfo(match.id, currentPeriod);
-      if (stoppage) {
-        // O detalhe do jogo é mais confiável que a lista ao vivo.
-        // Isso evita usar "45+2" como acréscimo real quando o detalhe mostra "46:41 +6".
-        const periodStoppage = mergePeriodStoppage(stoppage.periods, match.periodStoppage);
-        enrichedMatches[index] = {
-          ...match,
-          stoppage,
-          periodStoppage,
-        };
-      }
-    })
-  );
-
-  return enrichedMatches;
+  return Promise.all(matches.map(async (match, index) => {
+    if (index >= MAX_STOPPAGE_ENRICHMENT) {
+      return { ...match, stoppageCoverage: 'detail-not-requested' };
+    }
+    const currentPeriod = inferPeriodFromMinute(match.minute, match.statusText);
+    const detail = await fetchStoppageInfo(match.id, currentPeriod);
+    return {
+      ...match,
+      stoppage: detail?.stoppage ?? match.stoppage,
+      periodStoppage: mergePeriodStoppage(detail?.stoppage?.periods, match.periodStoppage),
+      stoppageSignals: detail?.signals,
+      stoppageCoverage: detail ? 'detail-received' : 'detail-unavailable',
+    };
+  }));
 }
 
 async function fetchFrom365Scores(priorityIds: number[]): Promise<LiveMatch[]> {
@@ -905,7 +853,8 @@ async function fetchFrom365Scores(priorityIds: number[]): Promise<LiveMatch[]> {
         return isFootball && game.statusGroup === 3 && game.homeCompetitor && game.awayCompetitor;
       })
       .map((game) => {
-        const displayMinute = game.preciseGameTime ?? game.gameTimeDisplay ?? game.statusText;
+        const displayMinute = game.gameTimeDisplay ??
+          (typeof game.preciseGameTime === 'string' ? game.preciseGameTime : undefined);
         const currentPeriod = inferPeriodFromMinute(game.gameTime ?? displayMinute, game.statusText);
         const addedTimeMinutes = parseAddedTimeMinutes(displayMinute);
         const calculatedStoppage = calculateStoppageFromActualPlayTime(game.actualPlayTime, currentPeriod);
