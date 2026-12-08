@@ -167,6 +167,7 @@ async function refresh(origin:string, follow:string){
       const capturedAt=new Date().toISOString();
       const items=matches.map(m=>({event_key:eventKey(m),match_data:m,snapshot_data:snapshot(m,capturedAt)}));
       const aliasRows=matches.flatMap(m=>aliases(m).map(alias=>({alias,event_key:eventKey(m)})));
+      // Keep fresh, unchanged evidence for a signal being measured, without increasing provider calls.
       // The lease owner check fences late writers. Both writes commit atomically.
       const result=await sql.transaction(q=>[
         q`WITH lease AS (SELECT id FROM live_engine_control WHERE id=1 AND owner=${owner} AND lease_until>NOW() FOR UPDATE),
@@ -175,8 +176,17 @@ async function refresh(origin:string, follow:string){
           ON CONFLICT(event_key) DO UPDATE SET match_data=EXCLUDED.match_data,updated_at=EXCLUDED.updated_at WHERE live_engine_matches.updated_at<EXCLUDED.updated_at RETURNING event_key),
         snapshots AS (INSERT INTO live_engine_snapshots(event_key,captured_at,snapshot_data)
           SELECT d.event_key,${capturedAt}::timestamptz,d.snapshot_data FROM data d JOIN saved USING(event_key)
-          WHERE NOT EXISTS(SELECT 1 FROM LATERAL(SELECT snapshot_data FROM live_engine_snapshots WHERE event_key=d.event_key ORDER BY captured_at DESC LIMIT 1) old
-            WHERE (old.snapshot_data-'capturedAt'-'sourceObservedAt')=(d.snapshot_data-'capturedAt'-'sourceObservedAt'))
+          WHERE NOT EXISTS(SELECT 1 FROM LATERAL(SELECT snapshot_data,captured_at FROM live_engine_snapshots WHERE event_key=d.event_key ORDER BY captured_at DESC LIMIT 1) old
+            WHERE (old.snapshot_data-'capturedAt'-'sourceObservedAt')=(d.snapshot_data-'capturedAt'-'sourceObservedAt')
+            AND NOT ((
+              d.snapshot_data->>'quality'='verified'
+              AND d.snapshot_data->'corners'->>'total' IS NOT NULL
+              AND (d.snapshot_data->>'sourceObservedAt')::timestamptz > COALESCE((old.snapshot_data->>'sourceObservedAt')::timestamptz,old.captured_at)
+              AND old.captured_at<=${capturedAt}::timestamptz-INTERVAL '45 seconds'
+              AND EXISTS(SELECT 1 FROM live_recommendations_v2 r
+                WHERE r.event_key=d.event_key AND r.decision='OPORTUNIDADE' AND r.resolved_at IS NULL
+                AND r.recorded_at BETWEEN ${capturedAt}::timestamptz-INTERVAL '12 minutes' AND ${capturedAt}::timestamptz)
+            ) IS TRUE))
           ON CONFLICT DO NOTHING RETURNING id),
         mapped AS (INSERT INTO live_engine_aliases(alias,event_key) SELECT a.alias,a.event_key FROM jsonb_to_recordset(${JSON.stringify(aliasRows)}::jsonb) AS a(alias text,event_key text),lease
           ON CONFLICT(alias) DO UPDATE SET updated_at=NOW() WHERE live_engine_aliases.event_key=EXCLUDED.event_key RETURNING alias)

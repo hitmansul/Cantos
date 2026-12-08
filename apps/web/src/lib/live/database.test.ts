@@ -57,6 +57,32 @@ it('executes atomic central persistence and suppresses identical snapshots',asyn
  const after=(await context.db.query<any>('SELECT COUNT(*)::int AS n FROM live_engine_snapshots')).rows[0].n;expect(after).toBe(before);
  const healthy=await(await health()).json();expect(healthy.databaseReachable).toBe(true);expect(healthy.activeMatches).toBe(1);
 },30000);
+it('keeps a fresh unchanged observation only while a signal needs evidence',async()=>{
+ const state=(globalThis as any).__cornerGptLiveEngine;
+ const t=Date.now(), at=(offset:number)=>new Date(t+offset).toISOString();
+ const id=77, eventKey=String(id);
+ const pair=(n:number)=>({home:n,away:0,total:n});
+ const h:Sample[]=Array.from({length:6},(_,i)=>({capturedAt:at((i-6)*60000),minute:65+i,minuteNumber:65+i,corners:pair(i+4),shots:pair(10+i*2),dangerousAttacks:pair(i*2),quality:'verified',statsSource:'365scores'}));
+ const a=assess(eventKey,h,at(-60000),t-60000);
+ expect(a.decision).toBe('OPORTUNIDADE');
+ const payload={id,sourceIds:{scores365:id},source:'365scores',minute:70,homeTeam:{name:'A',score:0},awayTeam:{name:'B',score:0},observedAt:at(0),statsObservedAt:at(-60000),statsSource:'365scores',corners:pair(9)};
+ const req=new NextRequest('https://test.invalid/api/live/central');
+ const collect=async()=>{
+  await context.db.query("UPDATE live_engine_control SET last_success_at=NOW()-INTERVAL '60 seconds',last_attempt_at=NOW()-INTERVAL '60 seconds'");
+  state.hydratedAt=0;
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({matches:[payload]}))));
+  const result=await(await central(req)).json();
+  expect(result.persistenceConfirmed,result.error).toBe(true);
+ };
+ const count=async()=>Number((await context.db.query<{n:number}>('SELECT COUNT(*)::int AS n FROM live_engine_snapshots WHERE event_key=$1',[eventKey])).rows[0].n);
+ const age=()=>context.db.query("UPDATE live_engine_snapshots SET captured_at=NOW()-INTERVAL '50 seconds' WHERE id=(SELECT id FROM live_engine_snapshots WHERE event_key=$1 ORDER BY captured_at DESC LIMIT 1)",[eventKey]);
+ await collect(); expect(await count()).toBe(1);
+ await age();
+ expect(await recordAssessments([{eventKey,homeTeam:payload.homeTeam,awayTeam:payload.awayTeam,engineHistory:h,assessment:a}])).toBe(1);
+ await collect(); expect(await count()).toBe(1); // same provider read, never manufacture a new observation
+ payload.statsObservedAt=at(0);
+ await collect(); expect(await count()).toBe(2); // fresh provider read, no score/stat changes
+},30000);
 it.each([
  {id:51,stats:[{key:'3:total de chutes',label:'Total de chutes',home:'6',away:'4'},{key:'dangerous-attacks',label:'Ataques perigosos',home:'15',away:'12'},{key:'11:ataque',label:'Ataque',home:'83',away:'77'}],shots:10,attacks:160,dangerous:27},
  {id:52,stats:[{key:'shots-on-target',label:'Finalizações certas',home:'2',away:'1'},{key:'dangerous-attacks',label:'Ataques perigosos',home:'15',away:'12'}],shots:null,attacks:null,dangerous:27},

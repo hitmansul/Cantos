@@ -51,3 +51,11 @@ it('blocks new signals when the latest observation loses verification', () => {
  const history = [...samples, {...samples[5], capturedAt: at(6), quality: 'unknown'}];
  expect(assess('42', history, at(6), start + 6 * 60000).ready).toBe(false);
 });
+
+it('distinguishes coverage gaps, unverified reads, source switches, and corrections',()=>{
+ const now=start+11*60000;
+ expect(resolveWindow(at(0),4,'365scores',[obs(2)],5,now).reason).toBe('observation-gap');
+ expect(resolveWindow(at(0),4,'365scores',[{...obs(1),quality:'unknown'}],5,now).reason).toBe('unverified-observation');
+ expect(resolveWindow(at(0),4,'365scores',[obs(1,4,'api-football')],5,now).reason).toBe('source-changed');
+ expect(resolveWindow(at(0),4,'365scores',[obs(1,3)],5,now).reason).toBe('counter-corrected');
+});
