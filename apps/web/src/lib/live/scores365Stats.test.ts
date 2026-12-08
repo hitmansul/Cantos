@@ -125,3 +125,44 @@ it('stops dispatching queued requests after the provider rate limits a worker', 
   expect(fetcher).toHaveBeenCalledTimes(MAX_CONCURRENT_SCORES365_STATS);
   expect(results.size).toBe(0);
 });
+
+it('reuses the existing bounded detail requests for event estimates without inventing stoppage durations', async () => {
+  vi.resetModules();
+  const fetcher = vi.fn(async (input: string | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/web/games/') return new Response(JSON.stringify({ games: Array.from({length:13},(_,i) => {
+      const id = i + 20;
+      return {id, sportId:1, statusGroup:3, gameTime:45, gameTimeDisplay:"45'", statusText:'Intervalo',
+        preciseGameTime:{minutes:45,seconds:0}, homeCompetitor:{id:id*10,name:`Casa ${id}`}, awayCompetitor:{id:id*10+1,name:`Fora ${id}`}};
+    }) }));
+    if (url.pathname === '/web/game/stats/') return response(Number(url.searchParams.get('games')));
+    if (url.pathname === '/web/game/') {
+      const gameId = Number(url.searchParams.get('gameId'));
+      if (gameId === 21) return new Response('{}', {status:503});
+      if (gameId === 22) return new Response(JSON.stringify({game:{playByPlay:{feedURL:'https://test.invalid/match-feed'}}}));
+      return new Response(JSON.stringify({game:{events:[{gameTime:26,eventType:{id:1000,name:'Substitution'}}]}}));
+    }
+    if (url.pathname === '/match-feed') return new Response(JSON.stringify({Messages:[
+      {Comment:'Atendimento médico',Period:'1',Timeline:'40′',LastModified:'2026-01-01T20:40:00Z'},
+      {Comment:'O jogo recomeça',Period:'1',Timeline:'40′',LastModified:'2026-01-01T20:41:00Z'},
+      {Comment:'Revisão do VAR',Period:'2',Timeline:'72′',LastModified:'2026-01-01T21:20:00Z'},
+    ]}));
+    return new Response('{}', {status:503});
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const { GET } = await import('@/app/api/365scores/live/route');
+  const result = await (await GET(new NextRequest('https://test.invalid/api/365scores/live'))).json();
+  expect(result.matches[0]).toMatchObject({
+    minute:"45'", stoppageCoverage:'detail-received',
+    stoppageSignals:{firstHalf:{estimatedMinutes:1,events:[{timeline:'26′',reason:'Substituição'}]}},
+  });
+  expect(result.matches[0].periodStoppage).toBeUndefined();
+  expect(result.matches[1].stoppageCoverage).toBe('detail-unavailable');
+  expect(result.matches[2].periodStoppage.firstHalf).toMatchObject({totalStoppedMinutes:1,
+    incidents:[{durationMs:60000,reason:'Atendimento médico'}]});
+  expect(result.matches[2].periodStoppage.secondHalf).toMatchObject({totalStoppedMinutes:null,predictedAddedMinutes:null,
+    incidents:[{reason:'Revisão do VAR'}]});
+  expect(result.matches[2].periodStoppage.secondHalf.incidents[0]).not.toHaveProperty('durationMs');
+  expect(result.matches.at(-1).stoppageCoverage).toBe('detail-not-requested');
+  expect(fetcher.mock.calls.filter(([url])=>new URL(String(url)).pathname==='/web/game/')).toHaveLength(12);
+});

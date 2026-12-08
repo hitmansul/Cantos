@@ -3,7 +3,14 @@ import { useEffect, useRef, useState } from 'react';
 import { rankMatches, type AgentMatch } from '@/lib/live/agent';
 
 type Feed = { matches: AgentMatch[]; lastUpdated?: string; collectionConfirmed?: boolean; persistenceConfirmed?: boolean; error?: string; sourceStatus?: Record<string, string> };
-const minutes = (value: number | null | undefined) => value == null ? 'Não informado' : `${value.toFixed(1)} min`;
+const minutes = (value: number | null | undefined) => value == null || !Number.isFinite(value)
+  ? 'Não informado' : `${value.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} min`;
+const duration = (ms: number | undefined) => {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return 'Duração não informada';
+  const seconds = Math.round(ms / 1000);
+  const wholeMinutes = Math.floor(seconds / 60), remainder = seconds % 60;
+  return [wholeMinutes ? `${wholeMinutes} min` : '', remainder || !wholeMinutes ? `${remainder} s` : ''].filter(Boolean).join(' ');
+};
 export function CornerAgent() {
   const [feed, setFeed] = useState<Feed>({ matches: [] });
   const [error, setError] = useState('');
@@ -74,8 +81,23 @@ export function CornerAgent() {
           {!agent.current && <p className="mt-2 text-sm text-amber-500">Dados históricos; aguardando atualização.</p>}
           {(['firstHalf', 'secondHalf'] as const).map((half, index) => {
             const period = match.periodStoppage?.[half] ?? match.stoppage?.periods?.[half];
-            return <div key={half} className="mt-3 border-t pt-3 text-sm"><strong>{index + 1}º tempo</strong><p>Previsão estimada: {minutes(period?.predictedAddedMinutes)}</p><p>Tempo parado observado: {minutes(period?.totalStoppedMinutes)}</p><p>Acréscimo oficial: sem confirmação</p>
-              {period?.incidents?.length ? <ul className="mt-2 space-y-2">{period.incidents.map((incident, i) => <li key={`${incident.startAt ?? i}-${i}`} className="rounded border p-2">{incident.timeline ?? 'Minuto não informado'} · {incident.reason ?? 'Motivo não informado'} · {minutes(incident.durationMs == null ? null : incident.durationMs / 60000)}{incident.endAt ? '' : ' (registro aberto)'}</li>)}</ul> : <p className="mt-2 text-muted-foreground">Sem registro detalhado das paradas nesta fonte.</p>}
+            const signals = match.stoppageSignals?.[half];
+            const noDetails = match.stoppageCoverage === 'detail-not-requested' ? 'Detalhe não consultado neste ciclo.'
+              : match.stoppageCoverage === 'detail-unavailable' ? 'Detalhe indisponível nesta coleta.'
+              : 'Sem registro detalhado das paradas nesta fonte.';
+            const detectedIncidents = period?.incidents ?? [];
+            return <div key={half} className="mt-3 border-t pt-3 text-sm"><strong>{index + 1}º tempo</strong>
+              <p>Previsão estimada: {period?.predictedAddedMinutes != null
+                ? `${minutes(period.predictedAddedMinutes)} (com base nas paradas observadas)`
+                : signals ? `+${signals.estimatedMinutes} min (aproximação pelos eventos registrados; baixa confiança)`
+                : 'Sem dados para estimar'}</p>
+              <p>Tempo parado observado: {minutes(period?.totalStoppedMinutes)}</p>
+              <p>Acréscimo oficial: sem confirmação</p>
+              {detectedIncidents.length > 0
+                ? <ul aria-label="Paradas registradas" className="mt-2 space-y-2">{detectedIncidents.map((incident, i) => <li key={`${incident.startAt ?? i}-${i}`} className="rounded border p-2">{incident.timeline?.trim() || 'Minuto não informado'} · {incident.reason?.trim() || 'Motivo não informado'} · {incident.endAt ? duration(incident.durationMs) : 'Duração não informada (fim não confirmado)'}</li>)}</ul>
+                : <p className="mt-2 text-muted-foreground">{noDetails}</p>}
+              {signals && <><p className="mt-2 text-muted-foreground">Eventos relacionados a paradas, sem duração confirmada:</p>
+                <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map(event => <li key={`${event.timeline}-${event.category}`}>{event.timeline} · {event.reason} · Duração não informada</li>)}</ul></>}
             </div>;
           })}
         </details>

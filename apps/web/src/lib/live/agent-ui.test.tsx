@@ -20,3 +20,20 @@ it('does not claim there are no live games when acquisition fails', async () => 
  expect(await screen.findByRole('alert')).toBeTruthy();
  expect(screen.getByText(/Isso não confirma ausência/)).toBeTruthy();
 });
+it('shows event-based estimates separately from official time and observed downtime', async () => {
+ const time = new Date().toISOString();
+ vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+   lastUpdated:time, collectionConfirmed:true, persistenceConfirmed:true,
+   matches:[{id:8,minute:'45+2',homeTeam:{name:'Blooming',score:0},awayTeam:{name:'Real Potosi',score:0},
+     observedAt:time,stoppageCoverage:'detail-received',stoppageSignals:{
+       firstHalf:{events:[{timeline:'26′',reason:'Substituição',category:'substitution'}],estimatedMinutes:1},
+     }},
+   ],
+ }))));
+ render(<CornerAgent/>);
+ expect(await screen.findByText(/aproximação pelos eventos registrados/)).toBeTruthy();
+ expect(screen.getByText(/26′ · Substituição · Duração não informada/)).toBeTruthy();
+ expect(screen.getAllByText('Tempo parado observado: Não informado')).toHaveLength(2);
+ expect(screen.getAllByText('Acréscimo oficial: sem confirmação')).toHaveLength(2);
+ expect(screen.getByText('Previsão estimada: Sem dados para estimar')).toBeTruthy();
+});
