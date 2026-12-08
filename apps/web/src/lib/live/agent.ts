@@ -4,7 +4,7 @@ import type { StoppageSignals } from './stoppageSignals';
 export type Incident = { reason?: string; timeline?: string; durationMs?: number; startAt?: string; endAt?: string };
 export type Period = { totalStoppedMinutes?: number | null; predictedAddedMinutes?: number | null; incidents?: Incident[] };
 export type AgentMatch = {
-  id: number; eventKey?: string; minute: string | number; observedAt?: string; statsObservedAt?: string;
+  id: number; eventKey?: string; minute: string | number; statusText?: string; observedAt?: string; statsObservedAt?: string;
   competition?: string; homeTeam: { name: string; score: number }; awayTeam: { name: string; score: number };
   corners?: { total?: number }; statsSource?: string; assessment?: Assessment;
   liveStats?: { key?: string; label?: string; home?: string | number; away?: string | number }[];

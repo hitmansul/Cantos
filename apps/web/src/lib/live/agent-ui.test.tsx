@@ -31,7 +31,8 @@ it('shows event-based estimates separately from official time and observed downt
    ],
  }))));
  render(<CornerAgent/>);
- expect(await screen.findByText(/aproximação pelos eventos registrados/)).toBeTruthy();
+ expect(await screen.findByText('Previsão de acréscimos e paradas · +1 min (1º tempo, baixa confiança)')).toBeVisible();
+ expect(screen.getByText(/aproximação pelos eventos registrados/)).toBeTruthy();
  expect(screen.getByText(/26′ · Substituição · Duração não informada/)).toBeTruthy();
  expect(screen.getAllByText('Tempo parado observado: Não informado')).toHaveLength(2);
  expect(screen.getAllByText('Acréscimo oficial: sem confirmação')).toHaveLength(2);

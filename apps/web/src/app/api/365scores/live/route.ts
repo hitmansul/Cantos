@@ -816,9 +816,31 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
   }
 }
 
-async function enrichWithStoppage(matches: LiveMatch[]): Promise<LiveMatch[]> {
-  return Promise.all(matches.map(async (match, index) => {
-    if (index >= MAX_STOPPAGE_ENRICHMENT) {
+function stoppageDetailPriority(match: LiveMatch): number {
+  const baseMinute = typeof match.minute === 'number' ? match.minute
+    : Number(match.minute.match(/^\s*(\d{1,3})(?!\d)/)?.[1] ?? NaN);
+  if (!Number.isFinite(baseMinute) || baseMinute < 0 || baseMinute > 100) return 0;
+  const period = inferPeriodFromMinute(match.minute, match.statusText);
+  if (!period || /\b(intervalo|half.?time|ht)\b/.test(normalizeText(match.statusText))) return 0;
+  const regulationEnd = period === 'firstHalf' ? 45 : 90;
+  const distance = Math.max(0, regulationEnd - baseMinute);
+  // Consult the games with the most useful prediction window first, before the whistle.
+  // Prioritize known dismissals within that window, but keep the same call budget.
+  const red = match.liveStats?.find(row => [row.key, row.label].some(value =>
+    /^(red cards?|cartao vermelho|cartoes vermelhos)$/.test(normalizeText(value ?? ''))));
+  const dismissal = Number(red?.home) > 0 || Number(red?.away) > 0;
+  if (distance <= 10) return 100 - distance + (dismissal ? 15 : 0);
+  return dismissal ? 20 : 0;
+}
+
+async function enrichWithStoppage(matches: LiveMatch[], priorityIds: number[]): Promise<LiveMatch[]> {
+  const priority = new Set(priorityIds);
+  const selected = new Set([...matches].sort((a, b) =>
+    Number(priority.has(b.id)) - Number(priority.has(a.id)) ||
+    stoppageDetailPriority(b) - stoppageDetailPriority(a)
+  ).slice(0, MAX_STOPPAGE_ENRICHMENT).map(match => match.id));
+  return Promise.all(matches.map(async (match) => {
+    if (!selected.has(match.id)) {
       return { ...match, stoppageCoverage: 'detail-not-requested' };
     }
     const currentPeriod = inferPeriodFromMinute(match.minute, match.statusText);
@@ -899,7 +921,7 @@ async function fetchFrom365Scores(priorityIds: number[]): Promise<LiveMatch[]> {
       });
 
     const withStats = await enrichWith365Stats(liveMatches, priorityIds);
-    return enrichWithStoppage(withStats);
+    return enrichWithStoppage(withStats, priorityIds);
   } catch (err) {
     throw err;
   }
