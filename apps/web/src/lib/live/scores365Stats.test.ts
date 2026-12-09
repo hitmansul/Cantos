@@ -126,7 +126,7 @@ it('stops dispatching queued requests after the provider rate limits a worker', 
   expect(results.size).toBe(0);
 });
 
-it('reuses the existing bounded detail requests for event estimates without inventing stoppage durations', async () => {
+it('reuses the bounded detail feed without treating publication times as stoppage durations', async () => {
   vi.resetModules();
   const fetcher = vi.fn(async (input: string | URL) => {
     const url = new URL(String(input));
@@ -154,15 +154,15 @@ it('reuses the existing bounded detail requests for event estimates without inve
   const result = await (await GET(new NextRequest('https://test.invalid/api/365scores/live'))).json();
   expect(result.matches[0]).toMatchObject({
     minute:"45'", stoppageCoverage:'detail-received',
-    stoppageSignals:{firstHalf:{estimatedMinutes:1,events:[{timeline:'26′',reason:'Substituição'}]}},
+    stoppageSignals:{firstHalf:{events:[{timeline:'26′',reason:'Substituição'}]}},
   });
   expect(result.matches[0].periodStoppage).toBeUndefined();
   expect(result.matches[1].stoppageCoverage).toBe('detail-unavailable');
-  expect(result.matches[2].periodStoppage.firstHalf).toMatchObject({totalStoppedMinutes:1,
-    incidents:[{durationMs:60000,reason:'Atendimento médico'}]});
-  expect(result.matches[2].periodStoppage.secondHalf).toMatchObject({totalStoppedMinutes:null,predictedAddedMinutes:null,
-    incidents:[{reason:'Revisão do VAR'}]});
-  expect(result.matches[2].periodStoppage.secondHalf.incidents[0]).not.toHaveProperty('durationMs');
+  expect(result.matches[2].periodStoppage).toBeUndefined();
+  expect(result.matches[2].stoppageSignals).toEqual({
+    firstHalf:{events:[{timeline:'40′',category:'medical',reason:'Atendimento médico'}]},
+    secondHalf:{events:[{timeline:'72′',category:'var',reason:'Revisão do VAR'}]},
+  });
   expect(result.matches.at(-1).stoppageCoverage).toBe('detail-not-requested');
   expect(fetcher.mock.calls.filter(([url])=>new URL(String(url)).pathname==='/web/game/')).toHaveLength(12);
 });
@@ -199,7 +199,7 @@ it('fills only the missing half from the existing API-Football live response for
   expect(game.sourceIds).toEqual({scores365:20,apiFootball:30});
   expect(game.stoppageSignals.firstHalf.events).toHaveLength(1);
   expect(game.stoppageSignals.firstHalf.source).toBeUndefined();
-  expect(game.stoppageSignals.secondHalf).toMatchObject({source:'API-Football',estimatedMinutes:1,events:[{
+  expect(game.stoppageSignals.secondHalf).toMatchObject({source:'API-Football',events:[{
     timeline:'64′',reason:'Gol anulado (VAR)',category:'var',
   }]});
   expect(game.stoppageSignals.secondHalf.events).toHaveLength(1);
@@ -243,8 +243,8 @@ it('prioritizes a late match outside the provider’s first twelve and replays i
   const result = await (await GET(new NextRequest('https://test.invalid/api/365scores/live'))).json();
   expect(result.matches.map((m:{id:number}) => m.id)).toEqual(games.map(m => m.id));
   expect(result.matches.at(-1)).toMatchObject({id,stoppageCoverage:'detail-received',
-    stoppageSignals:{firstHalf:{estimatedMinutes:2,events:[{timeline:'6′'},{timeline:'25′',reason:'Pausa para hidratação'}]},
-    secondHalf:{estimatedMinutes:5,events:[
+    stoppageSignals:{firstHalf:{events:[{timeline:'6′'},{timeline:'25′',reason:'Pausa para hidratação'}]},
+    secondHalf:{events:[
       {timeline:'64′',reason:'Atendimento médico'},
       {timeline:'72′',reason:'Expulsão'},
       {timeline:'76′',reason:'Atendimento médico'},

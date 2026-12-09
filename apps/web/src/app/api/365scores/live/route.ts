@@ -7,7 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { collectScores365Stats, type Scores365Statistic } from '@/lib/live/scores365Stats';
 import { sameFixture } from '@/lib/live/identity';
-import { estimateFromScores365Detail, estimateFromApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
+import { collectScores365Events, collectApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
 import { apiFootballGet } from '../../utils/apiFootball';
 
 interface LiveMatch {
@@ -116,7 +116,6 @@ interface LiveStatRow {
 
 interface PlayByPlayMessage {
   Comment?: string;
-  LastModified?: string;
   Period?: string;
   Timeline?: string;
 }
@@ -165,7 +164,6 @@ const MAX_STOPPAGE_ENRICHMENT = 12;
 const MAX_API_FOOTBALL_STATS_ENRICHMENT = 8;
 const LIVE_CACHE_TTL_MS = 20_000;
 const STOPPAGE_MIN_DURATION_MS = 15_000;
-const STOPPAGE_MAX_OPEN_DURATION_MS = 7 * 60_000;
 const STOPPAGE_FETCH_TIMEOUT_MS = 4_500;
 
 let liveResponseCache:
@@ -181,39 +179,6 @@ let liveResponseCache:
       };
     }
   | undefined;
-
-const STOPPAGE_START_TERMS = [
-  'interrupted',
-  'match is stopped',
-  'play has been stopped',
-  'waits before resuming play',
-  'down injured',
-  'still down',
-  'down on the field',
-  'receiving treatment',
-  'medical staff',
-  'var check',
-  'video assistant referee',
-  'interromp',
-  'paralis',
-  'atendimento',
-  'lesionado',
-  'revisao do var',
-  'cheque do var',
-];
-
-const STOPPAGE_END_TERMS = [
-  'back on his feet',
-  'back on her feet',
-  'back on the field',
-  'play resumes',
-  'resume play',
-  'back underway',
-  'retoma',
-  'jogo recomeca',
-  'bola volta',
-  'de volta ao campo',
-];
 
 function normalizeText(value: string) {
   return value
@@ -268,11 +233,6 @@ function mergeMatch(base: LiveMatch, incoming: LiveMatch): LiveMatch {
       ...incoming.sourceIds,
     },
   };
-}
-
-function hasTerm(comment: string, terms: string[]) {
-  const normalized = normalizeText(comment);
-  return terms.some((term) => normalized.includes(term));
 }
 
 function toRoundedMinutes(ms: number) {
@@ -444,7 +404,6 @@ function calculateStoppageFromActualPlayTime(
   const totalStoppedMs = totalElapsedMs - ballInPlayMs;
   if (totalStoppedMs < STOPPAGE_MIN_DURATION_MS) return undefined;
 
-  const predictedAddedMs = Math.round(totalStoppedMs * 0.8);
   const targetPeriod = period ?? (totalElapsedMs > 45 * 60_000 ? 'secondHalf' : 'firstHalf');
   // This provider clock can be cumulative after halftime; don't assign it to the second half.
   if (targetPeriod === 'secondHalf') {
@@ -455,8 +414,8 @@ function calculateStoppageFromActualPlayTime(
   periods[targetPeriod] = {
     totalStoppedMs,
     totalStoppedMinutes: toRoundedMinutes(totalStoppedMs),
-    predictedAddedMs,
-    predictedAddedMinutes: toRoundedMinutes(predictedAddedMs),
+    predictedAddedMs: null,
+    predictedAddedMinutes: null,
     actualAddedMinutes: null,
     source: '365scores-actual-play-time',
     kind: 'calculated-stoppage',
@@ -660,12 +619,6 @@ async function enrichWith365Stats(matches: LiveMatch[], priorityIds: number[]): 
   });
 }
 
-function messageTime(message: PlayByPlayMessage) {
-  if (!message.LastModified) return null;
-  const timestamp = Date.parse(message.LastModified);
-  return Number.isFinite(timestamp) ? timestamp : null;
-}
-
 async function fetchWithTimeout(
   input: string,
   init: RequestInit,
@@ -680,97 +633,11 @@ async function fetchWithTimeout(
   }
 }
 
-function calculateStoppageInfo(messages: PlayByPlayMessage[]): StoppageInfo | undefined {
-  const sortedMessages = messages
-    .map((message) => ({ message, timestamp: messageTime(message) }))
-    .filter(
-      (entry): entry is { message: PlayByPlayMessage; timestamp: number } =>
-        typeof entry.timestamp === 'number' && Boolean(entry.message.Comment)
-    )
-    .sort((a, b) => a.timestamp - b.timestamp);
-
-  const incidents: StoppageIncident[] = [];
-  let openIncident:
-    | {
-        startMs: number;
-        startAt: string;
-        reason: string;
-        period?: PeriodKey;
-        rawPeriod?: string;
-        timeline?: string;
-      }
-    | undefined;
-
-  for (const entry of sortedMessages) {
-    const comment = entry.message.Comment ?? '';
-
-    if (!openIncident && hasTerm(comment, STOPPAGE_START_TERMS)) {
-      openIncident = {
-        startMs: entry.timestamp,
-        startAt: new Date(entry.timestamp).toISOString(),
-        reason: comment,
-        period: periodFromRawPeriod(entry.message.Period, entry.message.Timeline) ?? undefined,
-        rawPeriod: entry.message.Period,
-        timeline: entry.message.Timeline,
-      };
-      continue;
-    }
-
-    if (openIncident && hasTerm(comment, STOPPAGE_END_TERMS)) {
-      const endPeriod = periodFromRawPeriod(entry.message.Period, entry.message.Timeline);
-      const samePeriod = openIncident.period && endPeriod === openIncident.period;
-      const durationMs = entry.timestamp - openIncident.startMs;
-      if (samePeriod && durationMs > 0 && durationMs <= STOPPAGE_MAX_OPEN_DURATION_MS) {
-        incidents.push({
-          startAt: openIncident.startAt,
-          endAt: new Date(entry.timestamp).toISOString(),
-          durationMs,
-          reason: openIncident.reason,
-          period: openIncident.period,
-          rawPeriod: openIncident.rawPeriod,
-          timeline: openIncident.timeline,
-        });
-      }
-      openIncident = undefined;
-    }
-  }
-
-  if (openIncident?.period) {
-    // Without a verified return, do not extrapolate downtime from the wall clock.
-    incidents.push({
-      startAt: openIncident.startAt,
-      reason: openIncident.reason,
-      period: openIncident.period,
-      rawPeriod: openIncident.rawPeriod,
-      timeline: openIncident.timeline,
-    });
-  }
-
-  const periods = emptyPeriodStoppage();
-  (['firstHalf', 'secondHalf'] as const).forEach((period) => {
-    const periodIncidents = incidents.filter((incident) => incident.period === period);
-    if (!periodIncidents.length) return;
-    const totalStoppedMs = periodIncidents.reduce((sum, incident) => sum + (incident.durationMs ?? 0), 0) || null;
-    const predictedAddedMs = totalStoppedMs === null ? null : Math.round(totalStoppedMs * 0.8);
-    periods[period] = {
-      totalStoppedMs,
-      totalStoppedMinutes: totalStoppedMs === null ? null : toRoundedMinutes(totalStoppedMs),
-      predictedAddedMs,
-      predictedAddedMinutes: predictedAddedMs === null ? null : toRoundedMinutes(predictedAddedMs),
-      actualAddedMinutes: null,
-      source: '365scores-sportradar',
-      kind: 'calculated-stoppage',
-      incidents: periodIncidents,
-    };
-  });
-
-  return stoppageInfoFromPeriods(periods, '365scores-sportradar', 'calculated-stoppage');
-}
-
-async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null): Promise<{
+async function fetchStoppageInfo(match: LiveMatch, currentPeriod: PeriodKey | null): Promise<{
   stoppage?: StoppageInfo;
   signals?: StoppageSignals;
 } | undefined> {
+  const gameId = match.id;
   try {
     const detailRes = await fetchWithTimeout(
       `https://webws.365scores.com/web/game/?appTypeId=5&langId=31&gameId=${gameId}`,
@@ -791,26 +658,20 @@ async function fetchStoppageInfo(gameId: number, currentPeriod: PeriodKey | null
     const aggregate = calculateStoppageFromActualPlayTime(detail.game.actualPlayTime, currentPeriod);
     let messages: PlayByPlayMessage[] = [];
     const feedURL = detail.game.playByPlay?.feedURL;
-    let detailed: StoppageInfo | undefined;
     if (feedURL) {
       try {
         const playByPlayRes = await fetchWithTimeout(feedURL, { headers: SCORES365_HEADERS, cache: 'no-store' });
         if (playByPlayRes.ok) {
           const playByPlay = (await playByPlayRes.json()) as { Messages?: PlayByPlayMessage[] };
           if (Array.isArray(playByPlay.Messages)) messages = playByPlay.Messages;
-          detailed = calculateStoppageInfo(messages);
         }
       } catch (err) {
         console.warn('[live/365scores/stoppage-feed] error:', gameId, err);
       }
     }
 
-    const merged = mergePeriodStoppage(detailed?.periods, aggregate?.periods);
-    const source = detailed?.source ?? aggregate?.source;
-    return {
-      stoppage: merged && source ? stoppageInfoFromPeriods(merged, source, 'calculated-stoppage') : undefined,
-      signals: estimateFromScores365Detail(detail.game.events, messages),
-    };
+    const teams = new Map([[match.homeTeam.id, match.homeTeam.name], [match.awayTeam.id, match.awayTeam.name]]);
+    return { stoppage: aggregate, signals: collectScores365Events(detail.game.events, messages, teams) };
   } catch (err) {
     console.warn('[live/365scores/stoppage] error:', gameId, err);
     return undefined;
@@ -845,7 +706,7 @@ async function enrichWithStoppage(matches: LiveMatch[], priorityIds: number[]): 
       return { ...match, stoppageCoverage: 'detail-not-requested' };
     }
     const currentPeriod = inferPeriodFromMinute(match.minute, match.statusText);
-    const detail = await fetchStoppageInfo(match.id, currentPeriod);
+    const detail = await fetchStoppageInfo(match, currentPeriod);
     return {
       ...match,
       stoppage: detail?.stoppage ?? match.stoppage,
@@ -1074,7 +935,7 @@ async function fetchFromApiFootball(): Promise<LiveMatch[]> {
         competitionId: item.league.id,
         source: 'api-football',
         sourceIds: { apiFootball: item.fixture.id },
-        stoppageSignals: estimateFromApiFootballEvents(item.events),
+        stoppageSignals: collectApiFootballEvents(item.events, new Map([[item.teams.home.id, item.teams.home.name], [item.teams.away.id, item.teams.away.name]])),
         stoppage: announcedAddedTime,
         periodStoppage: announcedAddedTime?.periods,
       };
