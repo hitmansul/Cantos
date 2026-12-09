@@ -5,6 +5,8 @@ import { ensureLiveSchema as ensureSchema } from '@/lib/live/schema';
 import { aliases, initialKey, sameFixture } from '@/lib/live/identity';
 import { assess, analyticalHistory, recentHistory, trend as buildTrend, type Assessment } from '@/lib/live/intelligence';
 import { rankMatches, type AgentMatch } from '@/lib/live/agent';
+import { enrichAddedTimeForecasts, saveAddedTimeObservations } from '@/lib/live/addedTimeHistory';
+import type { AddedTime, AddedTimeForecast, FinishedAddedTime } from '@/lib/live/addedTime';
 import { recordAssessments } from '@/lib/live/recommendations';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -19,6 +21,12 @@ type LiveMatch = {
   id: number;
   minute: number | string;
   competition?: string;
+  source?: string;
+  competitionId?: number;
+  kickoffAt?: string;
+  statusText?: string;
+  addedTime?: AddedTime;
+  addedTimeForecast?: AddedTimeForecast;
   homeTeam: { id?: number; name: string; score: number };
   awayTeam: { id?: number; name: string; score: number };
   corners?: { home: number; away: number; total: number };
@@ -144,6 +152,11 @@ async function refresh(origin:string, follow:string){
       const required=pending.flatMap(r=>aliases(parseJson(r.match_data)));
       const url=new URL('/api/live/corners-fast',origin);
       if(follow)url.searchParams.set('follow',follow);
+      const finalIds=state.matches.filter(m=>(minuteNumber(m.minute) ?? 0)>=88 && (minuteNumber(m.minute) ?? 0)<=110
+        && m.sourceIds?.scores365 && !m.addedTime?.secondHalf?.played)
+        .sort((a,b)=>(minuteNumber(b.minute) ?? 0)-(minuteNumber(a.minute) ?? 0))
+        .slice(0,2).map(m=>m.sourceIds!.scores365!);
+      if(finalIds.length)url.searchParams.set('stoppageFinal',finalIds.join(','));
       if(required.length)url.searchParams.set('required',required.join(','));
       const response=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(35_000)});
       const payload=await response.json();
@@ -162,10 +175,17 @@ async function refresh(origin:string, follow:string){
         const previous=state.matches.find(old=>sameFixture(old,m));
         const candidate=initialKey(m);
         const unusedKey=reserved.has(candidate)?(m.sourceIds?.scores365?`scores365:${m.sourceIds.scores365}`:aliases(m)[0]):candidate;
-        return {...m,eventKey:known[0]??previous?.eventKey??unusedKey};
+        // Keep confirmed values for this same fixture through a temporary provider gap.
+        const displayAddedTime = {
+          firstHalf:{...previous?.addedTime?.firstHalf,...m.addedTime?.firstHalf},
+          secondHalf:{...previous?.addedTime?.secondHalf,...m.addedTime?.secondHalf},
+        };
+        return {...m,displayAddedTime,eventKey:known[0]??previous?.eventKey??unusedKey};
       });
       const capturedAt=new Date().toISOString();
-      const items=matches.map(m=>({event_key:eventKey(m),match_data:m,snapshot_data:snapshot(m,capturedAt)}));
+      // Do not sacrifice live collection if the optional forecast read fails or times out.
+      const withForecasts=await enrichAddedTimeForecasts(matches).catch(()=>matches);
+      const items=withForecasts.map(m=>({event_key:eventKey(m),match_data:{...m,addedTime:m.displayAddedTime,displayAddedTime:undefined},snapshot_data:snapshot(m,capturedAt)}));
       const aliasRows=matches.flatMap(m=>aliases(m).map(alias=>({alias,event_key:eventKey(m)})));
       // Keep fresh, unchanged evidence for a signal being measured, without increasing provider calls.
       // The lease owner check fences late writers. Both writes commit atomically.
@@ -196,6 +216,15 @@ async function refresh(origin:string, follow:string){
       if(!result[0].length)throw new Error('Lease de coleta expirou; escrita rejeitada');
       state.coverage=payload.cornerCoverage;state.collectionError=undefined;state.persisted=true;
       await hydrate(true);
+      // These are only the current verified observations, not carried-forward values or forecasts.
+      try{
+        const finals=(Array.isArray(payload.finishedAddedTime) ? payload.finishedAddedTime as FinishedAddedTime[] : [])
+          .filter(m=>finalIds.includes(m.id) && m.source==='365scores')
+          .slice(0,2).map(m=>({...m,sourceIds:{scores365:m.id}}));
+        const capture=[...matches,...finals];
+        await saveAddedTimeObservations(capture,m=>m.sourceIds?.scores365 ? 'scores365:'+m.sourceIds.scores365 : eventKey(m as LiveMatch),capturedAt);
+      }
+      catch(error){console.warn('[live/added-time] historical observation not saved', error instanceof Error ? error.name : 'unknown error');}
       // A failed assessment write cannot undo the committed collection.
       try{
         const evaluated=state.matches.map(m=>{const h=recentHistory(historyForMatch(m),Date.parse(capturedAt));return {...m,eventKey:eventKey(m),engineHistory:h,assessment:assess(eventKey(m),h,m.observedAt,Date.parse(capturedAt))};});

@@ -10,7 +10,11 @@ Todas as partidas descobertas entram na lista. A busca detalhada de estatística
 
 Expulsões são alertas visuais separados, com identidade estável por partida e contagem, baseados em estatísticas recentes de cartões vermelhos. Não alteram a pontuação de escanteios. Não há push, SMS ou WhatsApp nesta versão.
 
-As previsões de acréscimos e incidentes existentes são mantidos por tempo, com minuto, motivo e duração quando fornecidos. Relógios 45+N/90+N e campos extra ambíguos não são mais tratados como anúncios oficiais. Sem fonte explícita validada, o acréscimo oficial fica sem confirmação. Na ausência de duração medida, eventos explícitos podem gerar uma estimativa de baixa confiança; eventos não comprovam a duração de cada parada. Para um tempo sem eventos da fonte principal, são aproveitados eventos da API-Football já presentes na consulta de jogos ao vivo, somente quando a identidade da partida coincide; nenhuma consulta adicional é feita.
+A seção de acréscimos separa quatro fatos: faixa de previsão por tempo; acréscimo anunciado; tempo jogado além dos 45 ou 90 até o apito; e ocorrências com minuto, motivo e duração somente se comprovada. Relógio 45+N/90+N, campo `extra`, minuto de cartão e horários de atualização da narração não são anúncios ou durações. Para tempos sem eventos da 365Scores, são aproveitados eventos presentes na consulta geral da API-Football quando a identidade da partida coincide.
+
+Acréscimo anunciado só entra com campo específico de período do Sofascore disponível ou anúncio explícito na narração. No feed da 365Scores, apenas um marcador `end 1`/`end 2` com relógio de acréscimos alimenta o tempo jogado até o apito. A coleta tenta até dois jogos acompanhados que passaram de 88′ e encerraram na rodada seguinte, dentro das mesmas 12 consultas de detalhes e sem exibir jogo encerrado como ao vivo.
+
+A faixa histórica é opt-in pelos dados: 20 jogos para ajuste e 10 mais recentes para validação, da mesma competição/tempo, eventos anteriores ao pontapé inicial do jogo-alvo e no máximo 90 dias de histórico. Exige no mínimo 8 dos 10 resultados recentes dentro de uma faixa não trivial de até oito minutos de largura. Prefere anúncios; quando só o tempo jogado passa no teste, identifica o alvo na tela e não mistura as duas séries. A faixa não é previsão de cada parada, nem probabilidade garantida. A coleta normal acumula as observações sem nova assinatura e a manutenção expira dados após 100 dias.
 
 Bet365 internacional permanece indisponível até validar cobertura e acesso. Nenhuma odd ou país é presumido.
 
