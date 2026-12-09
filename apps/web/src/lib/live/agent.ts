@@ -2,7 +2,7 @@ import { type Assessment, nullable } from './intelligence';
 import type { StoppageSignals } from './stoppageSignals';
 
 export type Incident = { reason?: string; timeline?: string; durationMs?: number; startAt?: string; endAt?: string };
-export type Period = { totalStoppedMinutes?: number | null; predictedAddedMinutes?: number | null; incidents?: Incident[] };
+export type Period = { source?: string; totalStoppedMinutes?: number | null; predictedAddedMinutes?: number | null; incidents?: Incident[] };
 export type AgentMatch = {
   id: number; eventKey?: string; minute: string | number; statusText?: string; observedAt?: string; statsObservedAt?: string;
   competition?: string; homeTeam: { name: string; score: number }; awayTeam: { name: string; score: number };
@@ -27,11 +27,13 @@ export function inspectMatch(match: AgentMatch, healthy: boolean, now = Date.now
   const validCount = (value: number | null) => value !== null && Number.isInteger(value) && value >= 0 && value <= 11;
   const redCards = statisticsCurrent && (validCount(homeRed) || validCount(awayRed))
     ? { home: validCount(homeRed) ? homeRed : null, away: validCount(awayRed) ? awayRed : null } : null;
-  const hasRedCard = Boolean(redCards && ((redCards.home ?? 0) > 0 || (redCards.away ?? 0) > 0));
+  const dismissals = current ? (['firstHalf', 'secondHalf'] as const).flatMap(half =>
+    (match.stoppageSignals?.[half]?.events ?? []).filter(event => event.category === 'dismissal')) : [];
+  const hasRedCard = dismissals.length > 0 || Boolean(redCards && ((redCards.home ?? 0) > 0 || (redCards.away ?? 0) > 0));
   const assessment = match.assessment;
   const ready = statisticsCurrent && assessment?.ready === true && fresh(assessment.evaluatedAt, now);
   return {
-    key: match.eventKey ?? String(match.id), current, redCards, hasRedCard,
+    key: match.eventKey ?? String(match.id), current, redCards, hasRedCard, dismissals,
     decision: ready ? assessment.decision : 'COLETANDO',
     score: ready ? assessment.score : null,
     explanation: !current ? 'Coleta indisponível ou atrasada. Sinais suspensos.'

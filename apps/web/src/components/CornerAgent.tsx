@@ -5,23 +5,6 @@ import { rankMatches, type AgentMatch } from '@/lib/live/agent';
 type Feed = { matches: AgentMatch[]; lastUpdated?: string; collectionConfirmed?: boolean; persistenceConfirmed?: boolean; error?: string; sourceStatus?: Record<string, string> };
 const minutes = (value: number | null | undefined) => value == null || !Number.isFinite(value)
   ? 'Não informado' : `${value.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} min`;
-const duration = (ms: number | undefined) => {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return 'Duração não informada';
-  const seconds = Math.round(ms / 1000);
-  const wholeMinutes = Math.floor(seconds / 60), remainder = seconds % 60;
-  return [wholeMinutes ? `${wholeMinutes} min` : '', remainder || !wholeMinutes ? `${remainder} s` : ''].filter(Boolean).join(' ');
-};
-function addedTimeSummary(match: AgentMatch) {
-  const status = (match.statusText ?? '').toLowerCase();
-  const minute = Number(String(match.minute).match(/^\s*(\d{1,3})(?!\d)/)?.[1] ?? NaN);
-  if (!Number.isFinite(minute)) return undefined;
-  const half = /\b(2h|segundo|second)\b/.test(status) || minute > 45 ? 'secondHalf' : 'firstHalf';
-  const period = match.periodStoppage?.[half] ?? match.stoppage?.periods?.[half];
-  const signals = match.stoppageSignals?.[half];
-  const estimate = period?.predictedAddedMinutes ?? signals?.estimatedMinutes;
-  if (estimate == null || !Number.isFinite(estimate)) return undefined;
-  return ` · +${minutes(estimate)} (${half === 'firstHalf' ? '1º' : '2º'} tempo${period?.predictedAddedMinutes == null ? ', baixa confiança' : ', estimado'})`;
-}
 export function CornerAgent() {
   const [feed, setFeed] = useState<Feed>({ matches: [] });
   const [error, setError] = useState('');
@@ -84,11 +67,16 @@ export function CornerAgent() {
         <p className="text-xs text-muted-foreground">{match.competition ?? 'Competição não informada'} · {String(match.minute)}′</p>
         <h2 className="mt-2 text-lg font-bold">{match.homeTeam.name} × {match.awayTeam.name}</h2>
         <p className="mt-1">{match.homeTeam.score}–{match.awayTeam.score} · Escanteios: {agent.current ? match.corners?.total ?? 'Não informado' : 'Leitura atrasada'}</p>
-        {agent.hasRedCard && <p className="mt-3 rounded-lg border border-red-500 p-3 font-semibold text-red-500" role="alert">Expulsão informada · {match.homeTeam.name}: {agent.redCards?.home ?? '?'} · {match.awayTeam.name}: {agent.redCards?.away ?? '?'}</p>}
+        {agent.hasRedCard && <div className="mt-3 rounded-lg border border-red-500 p-3 font-semibold text-red-500" role="alert">
+          <p>Expulsão informada{agent.redCards && <> · {match.homeTeam.name}: {agent.redCards.home ?? '?'} · {match.awayTeam.name}: {agent.redCards.away ?? '?'}</>}</p>
+          {agent.dismissals.length
+            ? <ul aria-label="Minuto das expulsões">{agent.dismissals.map(({timeline, team}, i) => <li key={i}>{timeline}{team ? ' · ' + team : ''}</li>)}</ul>
+            : <p>Minuto não informado pela fonte</p>}
+        </div>}
         <div className="mt-4 rounded-lg border p-3"><strong>{agent.decision === 'OPORTUNIDADE' ? 'Sinal de escanteio' : agent.decision === 'COLETANDO' ? 'Coletando dados' : agent.decision === 'EVITAR' ? 'Sem sinal favorável' : 'Acompanhando'}</strong>
           {agent.score !== null && <span> · Força {agent.score}/100</span>}<p className="mt-2 text-sm text-muted-foreground">{agent.explanation}</p>
         </div>
-        <details className="mt-4"><summary className="cursor-pointer font-semibold">Previsão de acréscimos e paradas{agent.current ? addedTimeSummary(match) : null}</summary>
+        <details className="mt-4"><summary className="cursor-pointer font-semibold">Acréscimos e paradas</summary>
           {!agent.current && <p className="mt-2 text-sm text-amber-500">Dados históricos; aguardando atualização.</p>}
           {(['firstHalf', 'secondHalf'] as const).map((half, index) => {
             const period = match.periodStoppage?.[half] ?? match.stoppage?.periods?.[half];
@@ -96,19 +84,18 @@ export function CornerAgent() {
             const noDetails = match.stoppageCoverage === 'detail-not-requested' ? 'Detalhe não consultado neste ciclo.'
               : match.stoppageCoverage === 'detail-unavailable' ? 'Detalhe indisponível nesta coleta.'
               : 'Sem registro detalhado das paradas nesta fonte.';
-            const detectedIncidents = period?.incidents ?? [];
+            // Ignore historic values inferred from publication timestamps or heuristic event counts.
+            const aggregate = period?.source === '365scores-actual-play-time' ? period.totalStoppedMinutes : null;
             return <div key={half} className="mt-3 border-t pt-3 text-sm"><strong>{index + 1}º tempo</strong>
-              <p>Previsão estimada: {period?.predictedAddedMinutes != null
-                ? `${minutes(period.predictedAddedMinutes)} (com base nas paradas observadas)`
-                : signals ? `+${signals.estimatedMinutes} min (aproximação pelos eventos registrados; baixa confiança)`
-                : 'Sem dados para estimar'}</p>
-              <p>Tempo parado observado: {minutes(period?.totalStoppedMinutes)}</p>
+              <p>Previsão: dados insuficientes para estimar</p>
+              <p>Tempo total sem bola em jogo: {minutes(aggregate)}</p>
               <p>Acréscimo oficial: sem confirmação</p>
-              {detectedIncidents.length > 0
-                ? <ul aria-label="Paradas registradas" className="mt-2 space-y-2">{detectedIncidents.map((incident, i) => <li key={`${incident.startAt ?? i}-${i}`} className="rounded border p-2">{incident.timeline?.trim() || 'Minuto não informado'} · {incident.reason?.trim() || 'Motivo não informado'} · {incident.endAt ? duration(incident.durationMs) : 'Duração não informada (fim não confirmado)'}</li>)}</ul>
-                : <p className="mt-2 text-muted-foreground">{noDetails}</p>}
-              {signals && <><p className="mt-2 text-muted-foreground">Eventos relacionados a paradas, sem duração confirmada{signals.source ? ' (' + signals.source + ')' : ''}:</p>
-                <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map(event => <li key={`${event.timeline}-${event.category}`}>{event.timeline} · {event.reason} · Duração não informada</li>)}</ul></>}
+              {signals?.events.length ? <>
+                <p className="mt-2 text-muted-foreground">Ocorrências registradas{signals.source ? ' (' + signals.source + ')' : ''}:</p>
+                <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map((event, i) => <li key={i}>
+                  {event.timeline} · {event.reason}{event.team ? ' (' + event.team + ')' : ''} · Duração não confirmada
+                </li>)}</ul>
+              </> : <p className="mt-2 text-muted-foreground">{noDetails}</p>}
             </div>;
           })}
         </details>
