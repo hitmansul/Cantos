@@ -136,3 +136,14 @@ it('persists distinct announced and played values and builds a range only from p
  const {rows:stored}=await context.db.query("SELECT target,minutes FROM live_added_time_observations WHERE event_key='added-0' ORDER BY target");
  expect(stored).toEqual([{target:'announced',minutes:8},{target:'played',minutes:2}]);
 },30000);
+
+it('reports added-time coverage from persisted active data without fetching a provider', async()=>{
+  const now=new Date().toISOString();
+  await context.db.query("UPDATE live_engine_control SET last_success_at=$1,last_error=NULL",[now]);
+  await context.db.query("INSERT INTO live_engine_matches(event_key,match_data,updated_at) VALUES($1,$2,$3)",
+    ['added-health',{addedTime:{firstHalf:{announced:{minutes:8}}},stoppageSignals:{firstHalf:{source:'API-Football',events:[{category:'dismissal'}]}}},now]);
+  const fetcher=vi.fn();vi.stubGlobal('fetch',fetcher);
+  const {addedTimeCoverage}=await(await health()).json();
+  expect(addedTimeCoverage).toEqual({withAnnouncements:1,withPlayed:0,withForecast:0,withEvents:1,withApiFootballEvents:1});
+  expect(fetcher).not.toHaveBeenCalled();
+});

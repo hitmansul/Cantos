@@ -58,6 +58,6 @@ it('shows the historical range and observed values separately', async () => {
  render(<CornerAgent/>);
  expect(await screen.findByText(/Previsão de acréscimos e paradas · \+4 min a \+7 min/)).toBeVisible();
  expect(screen.getByText('Acréscimo oficial: +8 min (Sofascore)')).toBeTruthy();
- expect(screen.getByText('Tempo extra jogado até o apito: +10 min (365Scores)')).toBeTruthy();
+ expect(screen.getByText('Acréscimo jogado até o apito: +10 min (365Scores)')).toBeTruthy();
  expect(screen.getByText(/8 de 10 jogos ficaram nessa faixa/)).toBeTruthy();
 });

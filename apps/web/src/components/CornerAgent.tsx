@@ -16,7 +16,7 @@ function currentStoppageSummary(match:AgentMatch) {
   const official = match.addedTime?.[half]?.announced;
   if (official) return ` · ${displayAddedMinutes(official.minutes)} anunciados`;
   const forecast = match.addedTimeForecast;
-  return forecast?.half===half ? ` · ${forecastText(forecast)} (faixa histórica)` : '';
+  return forecast?.half===half ? ` · ${forecastText(forecast)} (faixa histórica de ${forecast.target==='announced' ? 'anúncios' : 'tempo jogado'})` : '';
 }
 export function CornerAgent() {
   const [feed, setFeed] = useState<Feed>({ matches: [] });
@@ -108,7 +108,7 @@ export function CornerAgent() {
               {forecast && !reading?.announced && <p className="text-muted-foreground">Na validação histórica, {forecast.withinRange} de {forecast.validated} jogos ficaram nessa faixa.</p>}
               <p>Tempo total sem bola em jogo: {minutes(aggregate)}</p>
               <p>Acréscimo oficial: {reading?.announced ? `${displayAddedMinutes(reading.announced.minutes)} (${reading.announced.source})` : 'sem confirmação'}</p>
-              {reading?.played && <p>Tempo extra jogado até o apito: {displayAddedMinutes(reading.played.minutes)} ({reading.played.source})</p>}
+              {reading?.played && <p>Acréscimo jogado até o apito: {displayAddedMinutes(reading.played.minutes)} ({reading.played.source})</p>}
               {signals?.events.length ? <>
                 <p className="mt-2 text-muted-foreground">Ocorrências registradas{signals.source ? ' (' + signals.source + ')' : ''}:</p>
                 <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map((event, i) => <li key={i}>

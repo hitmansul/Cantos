@@ -13,6 +13,15 @@ export async function GET(){
       FROM live_engine_snapshots WHERE captured_at>NOW()-INTERVAL '10 minutes'
     ) SELECT
       (SELECT COUNT(*)::int FROM active) AS active_matches,
+      (SELECT COUNT(*)::int FROM active WHERE match_data#>>'{addedTime,firstHalf,announced,minutes}' IS NOT NULL
+        OR match_data#>>'{addedTime,secondHalf,announced,minutes}' IS NOT NULL) AS added_announced,
+      (SELECT COUNT(*)::int FROM active WHERE match_data#>>'{addedTime,firstHalf,played,minutes}' IS NOT NULL
+        OR match_data#>>'{addedTime,secondHalf,played,minutes}' IS NOT NULL) AS added_played,
+      (SELECT COUNT(*)::int FROM active WHERE match_data#>>'{addedTimeForecast,target}' IS NOT NULL) AS added_forecast,
+      (SELECT COUNT(*)::int FROM active WHERE match_data#>>'{stoppageSignals,firstHalf,events,0,category}' IS NOT NULL
+        OR match_data#>>'{stoppageSignals,secondHalf,events,0,category}' IS NOT NULL) AS stoppage_events,
+      (SELECT COUNT(*)::int FROM active WHERE match_data#>>'{stoppageSignals,firstHalf,source}'='API-Football'
+        OR match_data#>>'{stoppageSignals,secondHalf,source}'='API-Football') AS stoppage_api_football,
       (SELECT EXTRACT(EPOCH FROM NOW()-MAX(updated_at))::int FROM active) AS newest_match_age_seconds,
       (SELECT COUNT(*)::int FROM active a WHERE NOT EXISTS(SELECT 1 FROM recent r WHERE r.event_key=a.event_key AND r.captured_at>NOW()-INTERVAL '90 seconds' AND r.snapshot_data->>'quality'='verified' AND r.snapshot_data->'corners'->>'total' IS NOT NULL)) AS uncovered_matches,
       (SELECT COUNT(*)::int FROM recent) AS snapshots_10m,
@@ -26,6 +35,8 @@ export async function GET(){
     return NextResponse.json({generatedAt,status,databaseReachable:true,activeMatches:active,
       newestMatchAgeSeconds:row?.newest_match_age_seconds??null,snapshots10m:count,matchesWithSnapshots10m:Number(row?.matches_with_snapshots_10m??0),
       exactNearDuplicates:duplicates,duplicateRatio:duplicates/Math.max(1,count),newestSnapshotAgeSeconds:row?.newest_snapshot_age_seconds??null,
+      addedTimeCoverage:{withAnnouncements:Number(row?.added_announced??0),withPlayed:Number(row?.added_played??0),
+        withForecast:Number(row?.added_forecast??0),withEvents:Number(row?.stoppage_events??0),withApiFootballEvents:Number(row?.stoppage_api_football??0)},
       uncoveredMatches:Number(row?.uncovered_matches??0),collectorAgeSeconds:row?.collector_age_seconds??null,sourceStatus:row?.source_status??null},
       {headers:{'Cache-Control':'no-store'},status:collectorStale?503:200});
   }catch(error){return NextResponse.json({generatedAt,status:isQuotaError(error)?'degraded-quota':'degraded-database',databaseReachable:false,retryable:true},{status:503});}
