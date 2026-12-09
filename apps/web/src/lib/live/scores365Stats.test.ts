@@ -254,3 +254,29 @@ it('prioritizes a late match outside the provider’s first twelve and replays i
   expect(result.matches.at(-1).periodStoppage).toBeUndefined();
   expect(fetcher.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/web/game/')).toHaveLength(12);
 });
+
+it('retrieves a recent whistled final from the same budget but does not list it as live', async () => {
+  vi.resetModules();
+  const make = (id:number) => ({id,sportId:1,statusGroup:3,gameTime:78,
+    competitionId:552,homeCompetitor:{id:id*10,name:'Casa '+id},awayCompetitor:{id:id*10+1,name:'Fora '+id}});
+  const completed = {...make(4804769),statusGroup:4,statusId:3};
+  const fetcher = vi.fn(async(input:string|URL)=>{
+    const url=new URL(String(input));
+    if(url.pathname==='/web/games/') return Response.json({games:[completed,...Array.from({length:12},(_,i)=>make(i+90))]});
+    if(url.pathname==='/web/game/stats/') return response(Number(url.searchParams.get('games')));
+    if(url.pathname==='/web/game/') return Response.json({game:Number(url.searchParams.get('gameId'))===completed.id
+      ? {playByPlay:{feedURL:'https://test.invalid/final-clock'}} : {events:[]}});
+    if(url.pathname==='/final-clock') return Response.json({Messages:[
+      {TypeName:'end 1',Period:'1',Timeline:'45',TimeLineSecondaryText:"+6'"},
+      {TypeName:'end 2',Period:'2',Timeline:'90',TimeLineSecondaryText:"+7'"},
+    ]});
+    return new Response('{}',{status:503});
+  });
+  vi.stubGlobal('fetch',fetcher);
+  const {GET}=await import('@/app/api/365scores/live/route');
+  const out=await(await GET(new NextRequest('https://test.invalid/api/365scores/live?stoppageFinal=4804769'))).json();
+  expect(out.matches.map((m:{id:number})=>m.id)).not.toContain(completed.id);
+  expect(out.finishedAddedTime).toEqual([{id:completed.id,source:'365scores',competitionId:552,minute:90,
+    addedTime:{firstHalf:{played:{minutes:6,source:'365Scores'}},secondHalf:{played:{minutes:7,source:'365Scores'}}}}]);
+  expect(fetcher.mock.calls.filter(([u])=>new URL(String(u)).pathname==='/web/game/')).toHaveLength(12);
+});

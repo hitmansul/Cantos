@@ -1,4 +1,5 @@
 import { type Assessment, nullable } from './intelligence';
+import type { AddedTime, AddedTimeForecast } from './addedTime';
 import type { StoppageSignals } from './stoppageSignals';
 
 export type Incident = { reason?: string; timeline?: string; durationMs?: number; startAt?: string; endAt?: string };
@@ -11,6 +12,8 @@ export type AgentMatch = {
   stoppage?: { periods?: { firstHalf?: Period; secondHalf?: Period } };
   periodStoppage?: { firstHalf?: Period; secondHalf?: Period };
   stoppageSignals?: StoppageSignals;
+  addedTime?: AddedTime;
+  addedTimeForecast?: AddedTimeForecast;
   stoppageCoverage?: 'detail-received' | 'detail-unavailable' | 'detail-not-requested';
 };
 const fresh = (value: string | undefined, now: number) => {

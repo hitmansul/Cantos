@@ -16,8 +16,11 @@ export async function cleanupLiveData(){
   if(!backlog||Date.now()-started>20_000)break;
   }
   const [retained]=await sql`WITH deleted AS(DELETE FROM live_recommendations_v2 WHERE evaluation_key IN(
-    SELECT evaluation_key FROM live_recommendations_v2 WHERE resolved_at IS NOT NULL AND recorded_at<NOW()-INTERVAL '180 days' LIMIT 100000) RETURNING evaluation_key)
-    SELECT COUNT(*)::int AS deleted_recommendations FROM deleted`;
+    SELECT evaluation_key FROM live_recommendations_v2 WHERE resolved_at IS NOT NULL AND recorded_at<NOW()-INTERVAL '180 days' LIMIT 100000) RETURNING evaluation_key),
+    aged_added_time AS (DELETE FROM live_added_time_observations o WHERE (o.event_key,o.half,o.target) IN (
+      SELECT event_key,half,target FROM live_added_time_observations WHERE observed_at<NOW()-INTERVAL '100 days' LIMIT 2000) RETURNING event_key)
+    SELECT (SELECT COUNT(*)::int FROM deleted) AS deleted_recommendations,
+      (SELECT COUNT(*)::int FROM aged_added_time) AS deleted_added_time`;
   const [aliases]=await sql`WITH deleted AS(DELETE FROM live_engine_aliases a WHERE a.alias IN(
     SELECT old.alias FROM live_engine_aliases old WHERE old.updated_at<NOW()-INTERVAL '30 days'
     AND NOT EXISTS(SELECT 1 FROM live_engine_matches m WHERE m.event_key=old.event_key)

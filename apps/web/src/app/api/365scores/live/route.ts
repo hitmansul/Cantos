@@ -8,6 +8,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { collectScores365Stats, type Scores365Statistic } from '@/lib/live/scores365Stats';
 import { sameFixture } from '@/lib/live/identity';
 import { collectScores365Events, collectApiFootballEvents, fillMissingStoppageHalves, type StoppageSignals } from '@/lib/live/stoppageSignals';
+import { matchHalf, reconcileAddedTime, scores365AddedTime, sofaAddedTime, type AddedTime, type FinishedAddedTime } from '@/lib/live/addedTime';
 import { apiFootballGet } from '../../utils/apiFootball';
 
 interface LiveMatch {
@@ -33,6 +34,8 @@ interface LiveMatch {
   stoppage?: StoppageInfo;
   periodStoppage?: PeriodStoppageInfo;
   stoppageSignals?: StoppageSignals;
+  addedTime?: AddedTime;
+  competitionIdMatchesSource?: boolean;
   stoppageCoverage?: 'detail-received' | 'detail-unavailable' | 'detail-not-requested';
 }
 
@@ -85,6 +88,7 @@ interface Scores365Game {
   id: number;
   sportId?: number;
   statusGroup?: number;
+  statusId?: number;
   statusText?: string;
   gameTime?: number;
   competitionId?: number;
@@ -176,6 +180,7 @@ let liveResponseCache:
         lastUpdated: string;
         sources: { scores365: number; sofascore: number; apiFootball: number };
         sourceStatus: Record<string,string>;
+        finishedAddedTime: FinishedAddedTime[];
       };
     }
   | undefined;
@@ -220,6 +225,7 @@ function mergeMatch(base: LiveMatch, incoming: LiveMatch): LiveMatch {
     ...base,
     competition: base.competition ?? incoming.competition,
     competitionId: base.competitionId || incoming.competitionId,
+    competitionIdMatchesSource: Boolean(base.competitionId && base.competitionIdMatchesSource !== false),
     corners: stats.corners,
     liveStats: stats.liveStats,
     statsSource: stats.statsSource,
@@ -227,6 +233,7 @@ function mergeMatch(base: LiveMatch, incoming: LiveMatch): LiveMatch {
     stoppage: base.stoppage ?? incoming.stoppage,
     periodStoppage: mergePeriodStoppage(base.periodStoppage, incoming.periodStoppage),
     stoppageSignals: fillMissingStoppageHalves(base.stoppageSignals, incoming.stoppageSignals),
+    addedTime: reconcileAddedTime(base.addedTime, incoming.addedTime),
     stoppageCoverage: base.stoppageCoverage ?? incoming.stoppageCoverage,
     sourceIds: {
       ...base.sourceIds,
@@ -636,6 +643,7 @@ async function fetchWithTimeout(
 async function fetchStoppageInfo(match: LiveMatch, currentPeriod: PeriodKey | null): Promise<{
   stoppage?: StoppageInfo;
   signals?: StoppageSignals;
+  addedTime?: AddedTime;
 } | undefined> {
   const gameId = match.id;
   try {
@@ -671,7 +679,7 @@ async function fetchStoppageInfo(match: LiveMatch, currentPeriod: PeriodKey | nu
     }
 
     const teams = new Map([[match.homeTeam.id, match.homeTeam.name], [match.awayTeam.id, match.awayTeam.name]]);
-    return { stoppage: aggregate, signals: collectScores365Events(detail.game.events, messages, teams) };
+    return { stoppage: aggregate, signals: collectScores365Events(detail.game.events, messages, teams), addedTime: scores365AddedTime(messages) };
   } catch (err) {
     console.warn('[live/365scores/stoppage] error:', gameId, err);
     return undefined;
@@ -683,7 +691,8 @@ function stoppageDetailPriority(match: LiveMatch): number {
     : Number(match.minute.match(/^\s*(\d{1,3})(?!\d)/)?.[1] ?? NaN);
   if (!Number.isFinite(baseMinute) || baseMinute < 0 || baseMinute > 100) return 0;
   const period = inferPeriodFromMinute(match.minute, match.statusText);
-  if (!period || /\b(intervalo|half.?time|ht)\b/.test(normalizeText(match.statusText))) return 0;
+  if (/\b(intervalo|half.?time|ht)\b/.test(normalizeText(match.statusText))) return 85;
+  if (!period) return 0;
   const regulationEnd = period === 'firstHalf' ? 45 : 90;
   const distance = Math.max(0, regulationEnd - baseMinute);
   // Consult the games with the most useful prediction window first, before the whistle.
@@ -695,12 +704,12 @@ function stoppageDetailPriority(match: LiveMatch): number {
   return dismissal ? 20 : 0;
 }
 
-async function enrichWithStoppage(matches: LiveMatch[], priorityIds: number[]): Promise<LiveMatch[]> {
+async function enrichWithStoppage(matches: LiveMatch[], priorityIds: number[], cap=MAX_STOPPAGE_ENRICHMENT): Promise<LiveMatch[]> {
   const priority = new Set(priorityIds);
   const selected = new Set([...matches].sort((a, b) =>
     Number(priority.has(b.id)) - Number(priority.has(a.id)) ||
     stoppageDetailPriority(b) - stoppageDetailPriority(a)
-  ).slice(0, MAX_STOPPAGE_ENRICHMENT).map(match => match.id));
+  ).slice(0, cap).map(match => match.id));
   return Promise.all(matches.map(async (match) => {
     if (!selected.has(match.id)) {
       return { ...match, stoppageCoverage: 'detail-not-requested' };
@@ -712,12 +721,13 @@ async function enrichWithStoppage(matches: LiveMatch[], priorityIds: number[]): 
       stoppage: detail?.stoppage ?? match.stoppage,
       periodStoppage: mergePeriodStoppage(detail?.stoppage?.periods, match.periodStoppage),
       stoppageSignals: detail?.signals,
+      addedTime: detail?.addedTime,
       stoppageCoverage: detail ? 'detail-received' : 'detail-unavailable',
     };
   }));
 }
 
-async function fetchFrom365Scores(priorityIds: number[]): Promise<LiveMatch[]> {
+async function fetchFrom365Scores(priorityIds: number[], finalIds:number[]): Promise<{matches:LiveMatch[];finishedAddedTime:FinishedAddedTime[]}> {
   try {
     const res = await fetch('https://webws.365scores.com/web/games/?appTypeId=5&langId=31&statuses=2', {
       headers: SCORES365_HEADERS,
@@ -782,8 +792,21 @@ async function fetchFrom365Scores(priorityIds: number[]): Promise<LiveMatch[]> {
         };
       });
 
-    const withStats = await enrichWith365Stats(liveMatches, priorityIds);
-    return enrichWithStoppage(withStats, priorityIds);
+    const requestedFinal = new Set(finalIds);
+    // Follow the final whistle for at most two previously tracked matches, within the same detail budget.
+    const completed = data.games.filter(g=>requestedFinal.has(g.id) && g.statusGroup===4 && g.statusId===3
+      && g.sportId===1 && g.competitionId && g.homeCompetitor && g.awayCompetitor).slice(0,2);
+    const [matches, finals] = await Promise.all([
+      enrichWith365Stats(liveMatches, priorityIds).then(withStats=>enrichWithStoppage(withStats, priorityIds, MAX_STOPPAGE_ENRICHMENT-completed.length)),
+      Promise.all(completed.map(async g=>{
+        const detail = await fetchStoppageInfo({id:g.id,minute:90,statusText:'Fim',competitionId:g.competitionId!,
+          homeTeam:{id:g.homeCompetitor!.id ?? 0,name:g.homeCompetitor!.name ?? 'Mandante',score:0},
+          awayTeam:{id:g.awayCompetitor!.id ?? 0,name:g.awayCompetitor!.name ?? 'Visitante',score:0}}, 'secondHalf');
+        if (!detail?.addedTime?.secondHalf?.played && !detail?.addedTime?.secondHalf?.announced) return undefined;
+        return {id:g.id,source:'365scores',competitionId:g.competitionId!,minute:90,addedTime:detail.addedTime} satisfies FinishedAddedTime;
+      })),
+    ]);
+    return {matches,finishedAddedTime:finals.filter((value):value is FinishedAddedTime=>!!value)};
   } catch (err) {
     throw err;
   }
@@ -833,29 +856,15 @@ async function fetchFromSofascore(): Promise<LiveMatch[]> {
     console.log('[live/sofascore] events:', events.length);
 
     return events.map((ev) => {
-      // Calculate elapsed minutes
+      const periodStatus = `${ev.status?.period ?? ''} ${ev.status?.description ?? ''}`.trim();
+      const currentHalf = matchHalf(periodStatus, undefined);
       let minute: number | string = ev.status?.description ?? 'AO VIVO';
-      if (ev.time?.currentPeriodStartTimestamp && ev.status?.period) {
-        const elapsed = Math.floor((Date.now() / 1000 - ev.time.currentPeriodStartTimestamp) / 60);
-        if (ev.status.period === '1st' || ev.status.period === 'HT') {
-          minute = Math.min(45, elapsed);
-        } else if (ev.status.period === '2nd') {
-          minute = Math.min(90, 45 + elapsed);
-        } else if (ev.status.period === 'OT') {
-          minute = 90 + elapsed;
-        }
+      if (/\b(ht|half.?time|intervalo)\b/i.test(periodStatus)) minute = 45;
+      else if (ev.time?.currentPeriodStartTimestamp && currentHalf) {
+        const elapsed = Math.max(0, Math.floor((Date.now() / 1000 - ev.time.currentPeriodStartTimestamp) / 60));
+        minute = currentHalf === 'firstHalf' ? Math.min(45, elapsed) : Math.min(90, 45 + elapsed);
       }
-
-      const currentPeriod =
-        periodFromRawPeriod(ev.status?.period, ev.status?.description) ??
-        inferPeriodFromMinute(minute, ev.status?.description);
-      const announcedAddedTime = calculateAnnouncedAddedTime(
-        null,
-        'sofascore-announced-added-time',
-        'Acréscimo sinalizado pelo relógio/status do SofaScore.',
-        ev.status?.description,
-        currentPeriod
-      );
+      const addedTime = sofaAddedTime(ev.time, periodStatus, minute);
 
       return {
         id: ev.id,
@@ -877,8 +886,7 @@ async function fetchFromSofascore(): Promise<LiveMatch[]> {
         competitionId: ev.tournament?.uniqueTournament?.id ?? 0,
         source: 'sofascore',
         sourceIds: { sofascore: ev.id },
-        stoppage: announcedAddedTime,
-        periodStoppage: announcedAddedTime?.periods,
+        addedTime,
       };
     });
   } catch (err) {
@@ -952,7 +960,9 @@ async function fetchFromApiFootball(): Promise<LiveMatch[]> {
 export async function GET(request: NextRequest) {
   const priorityIds = [...new Set((request.nextUrl.searchParams.get('priority') ?? '').split(',')
     .map(Number).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0, 300);
-  const priorityKey = priorityIds.join(',');
+  const finalIds = [...new Set((request.nextUrl.searchParams.get('stoppageFinal') ?? '').split(',')
+    .map(Number).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0,2);
+  const priorityKey = priorityIds.join(',') + '|' + finalIds.join(',');
   try {
     if (liveResponseCache && liveResponseCache.expiresAt > Date.now() && liveResponseCache.priorityKey === priorityKey) {
       return NextResponse.json({
@@ -962,14 +972,14 @@ export async function GET(request: NextRequest) {
     }
 
     const [scores365Result, sofascoreResult, apiFootballResult] = await Promise.allSettled([
-      fetchFrom365Scores(priorityIds),
+      fetchFrom365Scores(priorityIds, finalIds),
       fetchFromSofascore(),
       fetchFromApiFootball(),
     ]);
 
     const results=[scores365Result,sofascoreResult,apiFootballResult];
     if(results.every(r=>r.status==='rejected'))return NextResponse.json({matches:[],error:'Todas as fontes ao vivo estão indisponíveis',sourceStatus:{scores365:'unavailable',sofascore:'unavailable',apiFootball:'unavailable'}},{status:503});
-    const scores365Matches = scores365Result.status === 'fulfilled' ? scores365Result.value : [];
+    const scores365Matches = scores365Result.status === 'fulfilled' ? scores365Result.value.matches : [];
     const sfMatches = sofascoreResult.status === 'fulfilled' ? sofascoreResult.value : [];
     const afMatches = apiFootballResult.status === 'fulfilled' ? apiFootballResult.value : [];
 
@@ -992,6 +1002,7 @@ export async function GET(request: NextRequest) {
     const body = {
       sourceStatus:{scores365:scores365Result.status==='fulfilled'?'available':'unavailable',sofascore:sofascoreResult.status==='fulfilled'?'available':'unavailable',apiFootball:apiFootballResult.status==='fulfilled'?'available':'unavailable'},
       matches: allMatches,
+      finishedAddedTime:scores365Result.status==='fulfilled' ? scores365Result.value.finishedAddedTime : [],
       count: allMatches.length,
       lastUpdated: new Date().toISOString(),
       sources: {

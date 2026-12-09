@@ -78,10 +78,12 @@ export function collectScores365Events(events: unknown, messages: unknown, teams
     const comment = normalize(message.Comment);
     const name = /^delay in match because of an injury(?:[ .]|$)/.test(comment) ? 'Medical stoppage'
       : /^delay in match for a drinks break(?:[ .]|$)/.test(comment) ? 'Drinks break'
-      : /\b(?:atendimento medico|receiving treatment|down injured|medical staff)\b/.test(comment) ? 'Medical treatment'
+      : /\b(?:atendimento medico|receiving treatment|down injured|medical staff|attention to the injured|writhing in pain)\b/.test(comment) ? 'Medical treatment'
       : /\b(?:var check|var review|revisao do var)\b/.test(comment) ? 'VAR'
-      : /\b(?:play has been interrupted|match is stopped|jogo foi interrompido)\b/.test(comment) ? 'Match interruption' : null;
-    const timeline = /^(\d{1,2})(?:\+(\d{1,2}))?['′]?$/.exec(String(message.Timeline ?? '').trim());
+      : /\b(?:play has been interrupted|play has been suspended|match is stopped|jogo foi interrompido)\b/.test(comment) ? 'Match interruption' : null;
+    const extra = /^\+(\d{1,2})['′]?$/.exec(String(message.TimeLineSecondaryText ?? '').trim())?.[1];
+    const clock = String(message.Timeline ?? '').trim().replace(/['′]$/, '');
+    const timeline = /^(\d{1,2})(?:\+(\d{1,2}))?$/.exec(extra && /^\d{1,2}$/.test(clock) ? clock+'+'+extra : clock);
     if (!name || !timeline) continue;
     const minute = Number(timeline[1]);
     if (message.Period !== (minute <= 45 ? '1' : '2')) continue;

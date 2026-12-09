@@ -1,10 +1,23 @@
 "use client";
 import { useEffect, useRef, useState } from 'react';
 import { rankMatches, type AgentMatch } from '@/lib/live/agent';
+import { matchHalf } from '@/lib/live/addedTime';
 
 type Feed = { matches: AgentMatch[]; lastUpdated?: string; collectionConfirmed?: boolean; persistenceConfirmed?: boolean; error?: string; sourceStatus?: Record<string, string> };
 const minutes = (value: number | null | undefined) => value == null || !Number.isFinite(value)
   ? 'Não informado' : `${value.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} min`;
+function displayAddedMinutes(value:number) { return `+${value} min`; }
+function forecastText(forecast: NonNullable<AgentMatch['addedTimeForecast']>) {
+  return `${displayAddedMinutes(forecast.from)} a ${displayAddedMinutes(forecast.to)}`;
+}
+function currentStoppageSummary(match:AgentMatch) {
+  const half = matchHalf(match.statusText,match.minute);
+  if (!half) return '';
+  const official = match.addedTime?.[half]?.announced;
+  if (official) return ` · ${displayAddedMinutes(official.minutes)} anunciados`;
+  const forecast = match.addedTimeForecast;
+  return forecast?.half===half ? ` · ${forecastText(forecast)} (faixa histórica)` : '';
+}
 export function CornerAgent() {
   const [feed, setFeed] = useState<Feed>({ matches: [] });
   const [error, setError] = useState('');
@@ -76,7 +89,7 @@ export function CornerAgent() {
         <div className="mt-4 rounded-lg border p-3"><strong>{agent.decision === 'OPORTUNIDADE' ? 'Sinal de escanteio' : agent.decision === 'COLETANDO' ? 'Coletando dados' : agent.decision === 'EVITAR' ? 'Sem sinal favorável' : 'Acompanhando'}</strong>
           {agent.score !== null && <span> · Força {agent.score}/100</span>}<p className="mt-2 text-sm text-muted-foreground">{agent.explanation}</p>
         </div>
-        <details className="mt-4"><summary className="cursor-pointer font-semibold">Acréscimos e paradas</summary>
+        <details className="mt-4"><summary className="cursor-pointer font-semibold">Previsão de acréscimos e paradas{agent.current ? currentStoppageSummary(match) : null}</summary>
           {!agent.current && <p className="mt-2 text-sm text-amber-500">Dados históricos; aguardando atualização.</p>}
           {(['firstHalf', 'secondHalf'] as const).map((half, index) => {
             const period = match.periodStoppage?.[half] ?? match.stoppage?.periods?.[half];
@@ -84,12 +97,18 @@ export function CornerAgent() {
             const noDetails = match.stoppageCoverage === 'detail-not-requested' ? 'Detalhe não consultado neste ciclo.'
               : match.stoppageCoverage === 'detail-unavailable' ? 'Detalhe indisponível nesta coleta.'
               : 'Sem registro detalhado das paradas nesta fonte.';
+            const reading = match.addedTime?.[half];
+            const forecast = agent.current && match.addedTimeForecast?.half===half ? match.addedTimeForecast : undefined;
             // Ignore historic values inferred from publication timestamps or heuristic event counts.
             const aggregate = period?.source === '365scores-actual-play-time' ? period.totalStoppedMinutes : null;
             return <div key={half} className="mt-3 border-t pt-3 text-sm"><strong>{index + 1}º tempo</strong>
-              <p>Previsão: dados insuficientes para estimar</p>
+              <p>Previsão: {reading?.announced ? 'acréscimo já anunciado' : forecast
+                ? `${forecastText(forecast)} (${forecast.target==='announced' ? 'histórico de anúncios' : 'histórico de tempo extra jogado, não oficial'})`
+                : 'dados insuficientes para estimar'}</p>
+              {forecast && !reading?.announced && <p className="text-muted-foreground">Na validação histórica, {forecast.withinRange} de {forecast.validated} jogos ficaram nessa faixa.</p>}
               <p>Tempo total sem bola em jogo: {minutes(aggregate)}</p>
-              <p>Acréscimo oficial: sem confirmação</p>
+              <p>Acréscimo oficial: {reading?.announced ? `${displayAddedMinutes(reading.announced.minutes)} (${reading.announced.source})` : 'sem confirmação'}</p>
+              {reading?.played && <p>Tempo extra jogado até o apito: {displayAddedMinutes(reading.played.minutes)} ({reading.played.source})</p>}
               {signals?.events.length ? <>
                 <p className="mt-2 text-muted-foreground">Ocorrências registradas{signals.source ? ' (' + signals.source + ')' : ''}:</p>
                 <ul aria-label="Eventos registrados" className="mt-2 space-y-2">{signals.events.map((event, i) => <li key={i}>

@@ -6,7 +6,7 @@ vi.mock('@/app/api/utils/sql',()=>{
  const statement=(strings:TemplateStringsArray,params:unknown[])=>({text:strings.reduce((out,s,i)=>out+(i?'$'+i:'')+s,''),params});
  const sql=Object.assign(async(strings:TemplateStringsArray,...params:unknown[])=>{const q=statement(strings,params);return(await context.db.query(q.text,q.params)).rows;},
  {transaction:async(build:Function)=>context.db.transaction(async tx=>{const queries=build((s:TemplateStringsArray,...p:unknown[])=>statement(s,p));const results=[];for(const q of queries)results.push((await tx.query(q.text,q.params)).rows);return results;})});
- return{default:sql,liveSql:sql,isQuotaError:()=>false};
+ return{default:sql,liveSql:sql,liveAuxSql:sql,isQuotaError:()=>false};
 });
 import { ensureLiveSchema } from './schema';
 import { recordAssessments,resolveRecommendations } from './recommendations';
@@ -117,4 +117,22 @@ it('coalesces repeated callers across instances without relabeling stale data',a
  const stale=await(await central(req)).json();
  expect(fetcher).not.toHaveBeenCalled();expect(stale.collectionConfirmed).toBe(false);
  expect(stale.matches.every((m:any)=>m.assessment.ready===false)).toBe(true);
+},30000);
+
+it('persists distinct announced and played values and builds a range only from prior same-competition games', async()=>{
+ const { enrichAddedTimeForecasts, saveAddedTimeObservations }=await import('./addedTimeHistory');
+ const now=Date.now();
+ const rows=Array.from({length:30},(_,i)=>({key:'added-'+i,source:'365scores',competitionId:907,
+   minute:45, addedTime:{firstHalf:{played:{minutes:2+i%4,source:'365Scores' as const}}}}));
+ for(const [i,m] of rows.entries()) await saveAddedTimeObservations([m],v=>v.key,new Date(now-(i+1)*86400000).toISOString());
+ const live={source:'365scores',competitionId:907,minute:42,statusText:'Primeiro Tempo',kickoffAt:new Date(now-42*60000).toISOString()};
+ const result=await enrichAddedTimeForecasts([live,{...live,competitionId:908},{...live,minute:45}]);
+ expect(result[0]).toHaveProperty('addedTimeForecast.to',5);
+ expect(result[0]).toHaveProperty('addedTimeForecast.target','played');
+ expect(result[1]).not.toHaveProperty('addedTimeForecast');expect(result[2]).not.toHaveProperty('addedTimeForecast');
+ const label={...live,key:'added-0',addedTime:{firstHalf:{announced:{minutes:8,source:'Sofascore' as const}}}};
+ await saveAddedTimeObservations([label],v=>v.key,new Date(now).toISOString());
+ await saveAddedTimeObservations([label],v=>v.key,new Date(now+1000).toISOString());
+ const {rows:stored}=await context.db.query("SELECT target,minutes FROM live_added_time_observations WHERE event_key='added-0' ORDER BY target");
+ expect(stored).toEqual([{target:'announced',minutes:8},{target:'played',minutes:2}]);
 },30000);

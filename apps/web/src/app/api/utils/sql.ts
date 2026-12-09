@@ -64,4 +64,5 @@ return sql;
 }
 // Only the live path has a short deadline; existing import/backfill queries retain their behavior.
 export const liveSql=guardedQuery(8_000);
+export const liveAuxSql=guardedQuery(1_600);
 export default guardedQuery();

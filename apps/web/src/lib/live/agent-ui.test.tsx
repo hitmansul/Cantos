@@ -39,11 +39,25 @@ it('keeps old event counts out of the forecast and separates aggregate time', as
    ],
  }))));
  render(<CornerAgent/>);
- expect(await screen.findByText('Acréscimos e paradas')).toBeVisible();
+ expect(await screen.findByText('Previsão de acréscimos e paradas')).toBeVisible();
  expect(screen.getByText(/26′ · Substituição · Duração não confirmada/)).toBeTruthy();
  expect(screen.getByText('Tempo total sem bola em jogo: 11,5 min')).toBeTruthy();
  expect(screen.getByText('Tempo total sem bola em jogo: Não informado')).toBeTruthy();
  expect(screen.getAllByText('Acréscimo oficial: sem confirmação')).toHaveLength(2);
  expect(screen.getAllByText('Previsão: dados insuficientes para estimar')).toHaveLength(2);
  expect(screen.queryByText(/\+1 min/)).toBeNull();
+});
+
+it('shows the historical range and observed values separately', async () => {
+ const time = new Date().toISOString();
+ vi.stubGlobal('fetch', vi.fn(async () => Response.json({lastUpdated:time, collectionConfirmed:true,persistenceConfirmed:true,matches:[
+   {id:100,minute:84,homeTeam:{name:'Casa',score:0},awayTeam:{name:'Fora',score:0},observedAt:time,
+    addedTime:{firstHalf:{announced:{minutes:8,source:'Sofascore'},played:{minutes:10,source:'365Scores'}}},
+    addedTimeForecast:{half:'secondHalf',target:'played',from:4,to:7,training:20,validated:10,withinRange:8}},
+ ]})));
+ render(<CornerAgent/>);
+ expect(await screen.findByText(/Previsão de acréscimos e paradas · \+4 min a \+7 min/)).toBeVisible();
+ expect(screen.getByText('Acréscimo oficial: +8 min (Sofascore)')).toBeTruthy();
+ expect(screen.getByText('Tempo extra jogado até o apito: +10 min (365Scores)')).toBeTruthy();
+ expect(screen.getByText(/8 de 10 jogos ficaram nessa faixa/)).toBeTruthy();
 });
