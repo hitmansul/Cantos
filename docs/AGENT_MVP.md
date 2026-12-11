@@ -28,3 +28,9 @@ Bet365 internacional permanece indisponível até validar cobertura e acesso. Ne
 - npm run build --workspace apps/web
 
 Em 20/11/2026 a produção respondeu com banco acessível e coletor sem sucesso por cerca de 41 dias. Uma chamada de verificação a /api/live/central voltou a confirmar coleta e persistência de 12 jogos. A retomada contínua do agendador ainda precisa ser comprovada.
+
+### Piloto de acréscimos da Premier League
+
+O piloto fica desligado sem `CANTOS_PREMIER_ADDED_TIME_COHORT` no ambiente do servidor. Não inclui dados reais no repositório, não reprocessa partidas ao abrir a tela e não altera coleta, esquema do banco ou outras ligas. Só fornece uma faixa histórica de **tempo jogado até o apito**, não o número da placa nem a duração das paradas. O histórico validado que já existe no banco continua tendo prioridade.
+
+Configurar somente com autorização de armazenamento e uso no Cantos. O lote JSON tem `competition: "365scores:7"` (identidade interna), `target: "played"`, `availableAt` (UTC, momento real em que todos os registros já estavam disponíveis para o Cantos) e `fixtures`. Cada partida terminada tem `fixtureId` (ID 365Scores conferido), `kickoffAt` (UTC) e os números `firstHalf` e `secondHalf` do relógio no apito. Não usar números anunciados como se fossem jogados, nem retroagir `availableAt`. O piloto usa partidas dos últimos 90 dias e preserva a exigência de 20 partidas para ajuste e 10 para validação. Para desligar, remover a variável e republicar.
