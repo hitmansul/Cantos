@@ -61,3 +61,52 @@ it('shows the historical range and observed values separately', async () => {
  expect(screen.getByText('Acréscimo jogado até o apito: +10 min (365Scores)')).toBeTruthy();
  expect(screen.getByText(/8 de 10 jogos ficaram nessa faixa/)).toBeTruthy();
 });
+
+it('shows a database quota failure instead of reporting insufficient history', async () => {
+ const time = new Date().toISOString();
+ vi.stubGlobal('fetch',vi.fn(async () => Response.json({lastUpdated:time,
+   collectionConfirmed:false,persistenceConfirmed:false,databaseStatus:'quota',
+   matches:[{id:12,minute:84,homeTeam:{name:'Casa',score:0},awayTeam:{name:'Fora',score:0},observedAt:time}]
+ })));
+ render(<CornerAgent/>);
+ expect(await screen.findByRole('alert')).toHaveTextContent('A cota do banco foi atingida');
+ expect(screen.getAllByText('Previsão: histórico indisponível por cota do banco')).toHaveLength(2);
+ expect(screen.queryByText('Previsão: dados insuficientes para estimar')).toBeNull();
+});
+
+it('reports a quota failure even if the unavailable feed returns no games', async () => {
+ vi.stubGlobal('fetch',vi.fn(async () => Response.json({databaseStatus:'quota',matches:[]},{status:503})));
+ render(<CornerAgent/>);
+ expect(await screen.findByRole('alert')).toHaveTextContent('A cota do banco foi atingida');
+ expect(screen.getByText(/Isso não confirma ausência/)).toBeTruthy();
+});
+
+it('shows a single compact radar, filters competitions and opens the selected match', async () => {
+ const now=new Date().toISOString();
+ const match=(id:number,name:string,competition:string,extra:Record<string,unknown>={})=>({
+   id,competition,minute:84,homeTeam:{name,score:1},awayTeam:{name:'Visitante '+id,score:0},
+   observedAt:now,statsObservedAt:now,corners:{total:0},...extra,
+ });
+ vi.stubGlobal('fetch',vi.fn(async()=>Response.json({lastUpdated:now,
+   collectionConfirmed:true,persistenceConfirmed:true,matches:[
+   match(1,'Brás FC','Liga Azul'),
+   match(2,'Serra AC','Liga Verde',{addedTimeForecast:{half:'secondHalf',target:'announced',from:4,to:7,training:20,validated:10,withinRange:8}}),
+   match(3,'Vale SC','Liga Verde',{addedTime:{secondHalf:{announced:{minutes:7,source:'Fonte'}}}}),
+ ]})));
+ render(<CornerAgent/>);
+ const first=await screen.findByRole('button',{name:'Detalhes: Brás FC × Visitante 1'});
+ expect(first).toHaveTextContent('Escanteios: 0');
+ expect(screen.getByRole('button',{name:'Detalhes: Vale SC × Visitante 3'})).toHaveTextContent('Anunciado');
+ fireEvent.change(screen.getByLabelText('Buscar jogo ou campeonato'),{target:{value:'bras'}});
+ expect(screen.getByRole('button',{name:'Detalhes: Brás FC × Visitante 1'})).toBeTruthy();
+ expect(screen.queryByRole('button',{name:'Detalhes: Vale SC × Visitante 3'})).toBeNull();
+ fireEvent.change(screen.getByLabelText('Buscar jogo ou campeonato'),{target:{value:''}});
+ fireEvent.change(screen.getByLabelText('Campeonato'),{target:{value:'Liga Verde'}});
+ expect(screen.queryByRole('button',{name:'Detalhes: Brás FC × Visitante 1'})).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Detalhes: Vale SC × Visitante 3'}));
+ expect(screen.getByRole('heading',{name:'Vale SC × Visitante 3'})).toBeVisible();
+ expect(document.querySelector('details')?.open).toBe(true);
+ fireEvent.change(screen.getByLabelText('Filtrar sinais'),{target:{value:'previsoes'}});
+ expect(screen.queryByRole('button',{name:'Detalhes: Vale SC × Visitante 3'})).toBeNull();
+ expect(screen.getByRole('button',{name:'Detalhes: Serra AC × Visitante 2'})).toHaveTextContent('Previsão da placa');
+});

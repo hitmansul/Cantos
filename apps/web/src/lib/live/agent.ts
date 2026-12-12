@@ -36,7 +36,7 @@ export function inspectMatch(match: AgentMatch, healthy: boolean, now = Date.now
   const assessment = match.assessment;
   const ready = statisticsCurrent && assessment?.ready === true && fresh(assessment.evaluatedAt, now);
   return {
-    key: match.eventKey ?? String(match.id), current, redCards, hasRedCard, dismissals,
+    key: match.eventKey ?? String(match.id), current, statisticsCurrent, redCards, hasRedCard, dismissals,
     decision: ready ? assessment.decision : 'COLETANDO',
     score: ready ? assessment.score : null,
     explanation: !current ? 'Coleta indisponível ou atrasada. Sinais suspensos.'

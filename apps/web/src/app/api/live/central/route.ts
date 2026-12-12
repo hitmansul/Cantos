@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { liveSql as sql } from '../../utils/sql';
+import { liveSql as sql, isQuotaError } from '../../utils/sql';
 import { randomUUID } from 'node:crypto';
 import { ensureLiveSchema as ensureSchema } from '@/lib/live/schema';
 import { aliases, initialKey, sameFixture } from '@/lib/live/identity';
@@ -215,7 +215,7 @@ async function refresh(origin:string, follow:string){
       ]);
       if(!result[0].length)throw new Error('Lease de coleta expirou; escrita rejeitada');
       state.coverage=payload.cornerCoverage;state.collectionError=undefined;state.persisted=true;
-      await hydrate(true);
+      // Persist verified observations even if reloading the full match history fails.
       // These are only the current verified observations, not carried-forward values or forecasts.
       try{
         const finals=(Array.isArray(payload.finishedAddedTime) ? payload.finishedAddedTime as FinishedAddedTime[] : [])
@@ -225,6 +225,7 @@ async function refresh(origin:string, follow:string){
         await saveAddedTimeObservations(capture,m=>m.sourceIds?.scores365 ? 'scores365:'+m.sourceIds.scores365 : eventKey(m as LiveMatch),capturedAt);
       }
       catch(error){console.warn('[live/added-time] historical observation not saved', error instanceof Error ? error.name : 'unknown error');}
+      await hydrate(true);
       // A failed assessment write cannot undo the committed collection.
       try{
         const evaluated=state.matches.map(m=>{const h=recentHistory(historyForMatch(m),Date.parse(capturedAt));return {...m,eventKey:eventKey(m),engineHistory:h,assessment:assess(eventKey(m),h,m.observedAt,Date.parse(capturedAt))};});
@@ -242,15 +243,16 @@ export async function GET(request:NextRequest){
   const historyMode=request.nextUrl.searchParams.get('history')??'summary';
   const requestedMatchId=request.nextUrl.searchParams.get('eventKey')??request.nextUrl.searchParams.get('matchId');
   const follow=(request.nextUrl.searchParams.get('follow')??'').split(',').map(Number).filter(v=>Number.isSafeInteger(v)&&v>0).slice(0,12).join(',');
-  let databaseUnavailable=false;
-  try{await hydrate();}catch(error){databaseUnavailable=true;state.persisted=false;state.collectionError=error instanceof Error?error.message:'Banco indisponível';}
-  if(databaseUnavailable&&Date.now()-(state.degradedReadAt??0)>25_000){
+  let databaseStatus: 'available' | 'quota' | 'unavailable' = 'available';
+  const databaseFailure = (error: unknown): 'quota' | 'unavailable' => isQuotaError(error) ? 'quota' : 'unavailable';
+  try{await hydrate();}catch(error){databaseStatus=databaseFailure(error);state.persisted=false;state.collectionError=error instanceof Error?error.message:'Banco indisponível';}
+  if(databaseStatus!=='available'&&Date.now()-(state.degradedReadAt??0)>25_000){
     state.degradedReadAt=Date.now();
     try{const r=await fetch(new URL('/api/live/corners-fast',request.nextUrl.origin),{cache:'no-store',signal:AbortSignal.timeout(25_000)});if(r.ok){const p=await r.json();state.matches=p.matches??[];state.history={};}}catch{}
   }
   const updated=Date.parse(state.updatedAt??'');
-  if(!databaseUnavailable&&(!Number.isFinite(updated)||Date.now()-updated>=REFRESH_MAX_AGE_MS)){
-    try{await refresh(request.nextUrl.origin,follow);}catch(error){state.collectionError=error instanceof Error?error.message:'Coleta indisponível';}
+  if(databaseStatus==='available'&&(!Number.isFinite(updated)||Date.now()-updated>=REFRESH_MAX_AGE_MS)){
+    try{await refresh(request.nextUrl.origin,follow);}catch(error){if(isQuotaError(error))databaseStatus='quota';state.collectionError=error instanceof Error?error.message:'Coleta indisponível';}
   }
   const now=Date.now(), source=state.matches.filter(m=>!requestedMatchId||eventKey(m)===requestedMatchId||String(m.id)===requestedMatchId);
   const responseLimit=historyMode==='full'?HISTORY_LIMIT:historyMode==='compact'?COMPACT_HISTORY_LIMIT:historyMode==='0'?0:SUMMARY_HISTORY_LIMIT;
@@ -263,7 +265,7 @@ export async function GET(request:NextRequest){
   const healthy=Boolean(state.persisted)&&!state.collectionError&&Number.isFinite(Date.parse(state.updatedAt??''))&&now-Date.parse(state.updatedAt!)<90_000;
   const agent = rankMatches(matches as AgentMatch[],healthy,now).map(({agent})=>agent);
   return NextResponse.json({agent:{mode:'autonomous-rules-v1',matches:agent,opportunities:agent.filter(m=>m.decision==='OPORTUNIDADE').length,redCardAlerts:agent.filter(m=>m.hasRedCard).length},matches,count:matches.length,lastUpdated:state.updatedAt,refreshQueued:false,
-    sourceStatus:state.sourceStatus,collectionConfirmed:healthy,persistenceConfirmed:healthy,error:state.collectionError??null,
+    sourceStatus:state.sourceStatus,databaseStatus,collectionConfirmed:healthy,persistenceConfirmed:healthy,error:state.collectionError??null,
     recommendationAnalytics:{ok:!state.analyticsError,error:state.analyticsError??null},
     engine:{mode:'central-persistent-neon-v2',persistence:healthy?'neon-postgresql':'degraded',refreshSeconds:25,historyLimit:HISTORY_LIMIT,compactHistoryLimit:12,summaryHistoryLimit:3,trendWindowMinutes:10,coverage:state.coverage??null}},
     {status:!healthy&&!matches.length?503:200,headers:{'Cache-Control':'no-store, max-age=0'}});
