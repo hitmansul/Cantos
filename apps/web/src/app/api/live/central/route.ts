@@ -43,7 +43,7 @@ type Snapshot = {
   dangerousAttacks: Pair; attacks: Pair; possession: Pair; totalStoppedMinutes: number | null;
   predictedAddedMinutes: number | null; stoppageIncidents: number; statsCount: number;
 };
-type State = { matches: LiveMatch[]; history: Record<string, Snapshot[]>; updatedAt: string | null; refreshInFlight: Promise<void> | null; coverage?: Record<string, unknown>; hydratedAt: number; persisted?: boolean; collectionError?: string; analyticsError?: string; sourceStatus?: unknown; degradedReadAt?:number };
+type State = { matches: LiveMatch[]; history: Record<string, Snapshot[]>; updatedAt: string | null; refreshInFlight: Promise<void> | null; coverage?: Record<string, unknown>; hydratedAt: number; persisted?: boolean; collectionError?: string; analyticsError?: string; sourceStatus?: unknown; degradedReadAt?:number; hydratedRevision?: string; hydratedValidUntil?: string };
 type MatchRow = { event_key: string; match_data: LiveMatch | string; updated_at: string | Date };
 type SnapshotRow = { event_key: string; snapshot_data: Snapshot | string };
 
@@ -100,25 +100,46 @@ function dedupeLiveMatches(matches: LiveMatch[]) {
 function pair(home: number | null, away: number | null): Pair { return { home, away, total: home !== null && away !== null ? home + away : null }; }
 function statPair(match: LiveMatch, aliases: string[]): Pair { const row = (match.liveStats ?? []).find(item => { const names = [item.label ?? '', (item.key ?? '').replace(/^\d+:/, '')].map(normalize); return aliases.some(alias => names.includes(alias)); }); return pair(parseNumber(row?.home), parseNumber(row?.away)); }
 
-async function hydrate(force = false) {
+async function hydrate(force = false): Promise<void> {
   if (!force && Date.now() - state.hydratedAt < HYDRATE_MAX_AGE_MS) return;
   await ensureSchema();
+  // Reuse only a locally loaded, unexpired committed revision. Metadata is always
+  // read in the same statement as the conditional data, even after losing the lease.
+  const revision = state.hydratedRevision;
+  const historyAtStart = state.history;
   // One statement and one database snapshot: metadata, fixtures and histories cannot cross collection cycles.
   const [row] = await sql`SELECT c.last_success_at,c.last_error,c.source_status,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('event_key',m.event_key,'match_data',m.match_data,
+    CASE WHEN c.last_success_at = ${revision ?? null}::timestamptz
+      AND NOW() < ${state.hydratedValidUntil ?? null}::timestamptz THEN NULL
+      ELSE COALESCE((SELECT jsonb_agg(jsonb_build_object('event_key',m.event_key,'match_data',m.match_data,
       'history',COALESCE((SELECT jsonb_agg(s.snapshot_data ORDER BY s.captured_at) FROM (
         SELECT snapshot_data,captured_at FROM live_engine_snapshots WHERE event_key=m.event_key
         AND captured_at>NOW()-INTERVAL '12 minutes' ORDER BY captured_at DESC LIMIT 120
       ) s),'[]'::jsonb))) FROM live_engine_matches m
-      WHERE m.updated_at>NOW()-INTERVAL '15 minutes' AND m.updated_at>=COALESCE(c.last_success_at,'-infinity'::timestamptz)), '[]'::jsonb) AS matches
+      WHERE m.updated_at>NOW()-INTERVAL '15 minutes' AND m.updated_at>=COALESCE(c.last_success_at,'-infinity'::timestamptz)), '[]'::jsonb) END AS matches
     FROM live_engine_control c WHERE id=1`;
-  const history: Record<string, Snapshot[]> = {};
-  const matches: LiveMatch[] = (row?.matches ?? []).map((item: {event_key:string;match_data:LiveMatch;history:Snapshot[]}) => {
-    history[item.event_key]=item.history;
-    return {...item.match_data,eventKey:item.event_key};
-  });
-  state.history=history; state.matches=dedupeLiveMatches(matches);
+  if (row?.matches === null && historyAtStart !== state.history) {
+    // Another request replaced the cache while this statement was in flight.
+    state.hydratedRevision=undefined;
+    return hydrate(true);
+  }
   state.updatedAt=row?.last_success_at?new Date(row.last_success_at).toISOString():null;
+  if (row?.matches !== null) {
+    const history: Record<string, Snapshot[]> = {};
+    const matches: LiveMatch[] = (row?.matches ?? []).map((item: {event_key:string;match_data:LiveMatch;history:Snapshot[]}) => {
+      history[item.event_key]=item.history;
+      return {...item.match_data,eventKey:item.event_key};
+    });
+    state.history=history; state.matches=dedupeLiveMatches(matches);
+    // Rows in the committed batch cannot be older than its revision. A history
+    // sample can age out sooner than the batch; preserve the original SQL window.
+    let validUntil=Date.parse(state.updatedAt ?? '')+15*60_000;
+    for (const samples of Object.values(history)) {
+      for (const item of samples) validUntil=Math.min(validUntil,Date.parse(item.capturedAt)+12*60_000);
+    }
+    state.hydratedRevision=state.updatedAt??undefined;
+    state.hydratedValidUntil=Number.isFinite(validUntil)?new Date(validUntil).toISOString():undefined;
+  }
   state.collectionError=row?.last_error??undefined;
   state.persisted=Boolean(state.updatedAt)&&!state.collectionError;
   state.sourceStatus=row?.source_status; state.hydratedAt=Date.now();
@@ -246,7 +267,7 @@ export async function GET(request:NextRequest){
   try{await hydrate();}catch(error){databaseUnavailable=true;state.persisted=false;state.collectionError=error instanceof Error?error.message:'Banco indisponível';}
   if(databaseUnavailable&&Date.now()-(state.degradedReadAt??0)>25_000){
     state.degradedReadAt=Date.now();
-    try{const r=await fetch(new URL('/api/live/corners-fast',request.nextUrl.origin),{cache:'no-store',signal:AbortSignal.timeout(25_000)});if(r.ok){const p=await r.json();state.matches=p.matches??[];state.history={};}}catch{}
+    try{const r=await fetch(new URL('/api/live/corners-fast',request.nextUrl.origin),{cache:'no-store',signal:AbortSignal.timeout(25_000)});if(r.ok){const p=await r.json();state.matches=p.matches??[];state.history={};state.hydratedRevision=undefined;}}catch{}
   }
   const updated=Date.parse(state.updatedAt??'');
   if(!databaseUnavailable&&(!Number.isFinite(updated)||Date.now()-updated>=REFRESH_MAX_AGE_MS)){

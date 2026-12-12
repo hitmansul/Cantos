@@ -1,10 +1,14 @@
 // @vitest-environment node
 import { beforeAll,afterAll,it,expect,vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
-const context=vi.hoisted(()=>({db:null as unknown as import('@electric-sql/pglite').PGlite}));
+const context=vi.hoisted(()=>({db:null as unknown as import('@electric-sql/pglite').PGlite, hydration:[] as Array<{bytes:number;reused:boolean}>}));
 vi.mock('@/app/api/utils/sql',()=>{
  const statement=(strings:TemplateStringsArray,params:unknown[])=>({text:strings.reduce((out,s,i)=>out+(i?'$'+i:'')+s,''),params});
- const sql=Object.assign(async(strings:TemplateStringsArray,...params:unknown[])=>{const q=statement(strings,params);return(await context.db.query(q.text,q.params)).rows;},
+ const sql=Object.assign(async(strings:TemplateStringsArray,...params:unknown[])=>{const q=statement(strings,params);const rows=(await context.db.query(q.text,q.params)).rows;
+ if(q.text.includes('AS matches\n    FROM live_engine_control')) context.hydration.push({
+  bytes:Buffer.byteLength(JSON.stringify(rows)),reused:(rows[0] as {matches?:unknown})?.matches===null,
+ });
+ return rows;},
  {transaction:async(build:Function)=>context.db.transaction(async tx=>{const queries=build((s:TemplateStringsArray,...p:unknown[])=>statement(s,p));const results=[];for(const q of queries)results.push((await tx.query(q.text,q.params)).rows);return results;})});
  return{default:sql,liveSql:sql,liveAuxSql:sql,isQuotaError:()=>false};
 });
@@ -147,3 +151,59 @@ it('reports added-time coverage from persisted active data without fetching a pr
   expect(addedTimeCoverage).toEqual({withAnnouncements:1,withPlayed:0,withForecast:0,withEvents:1,withApiFootballEvents:1});
   expect(fetcher).not.toHaveBeenCalled();
 });
+
+it('reduces hydration bytes on the same committed batch without dropping histories or fresh metadata',async()=>{
+ const db=context.db,state=(globalThis as any).__cornerGptLiveEngine;
+ const revision=new Date(Date.now()-32_000).toISOString();
+ await db.query("DELETE FROM live_engine_matches");
+ await db.query("UPDATE live_engine_control SET last_success_at=$1,last_attempt_at=NOW(),last_error=NULL,source_status='{}'",[revision]);
+ const matches=Array.from({length:25},(_,i)=>({id:600+i,minute:i===0?89:74,source:'365scores',sourceIds:{scores365:600+i},
+   homeTeam:{name:'Casa '+i,score:0},awayTeam:{name:'Fora '+i,score:0},observedAt:revision,statsObservedAt:revision,
+   corners:{total:7,home:3,away:4},liveStats:[{label:'shots',home:'8',away:'6'}]}));
+ await db.transaction(async tx=>{
+   for(const match of matches) {
+     await tx.query('INSERT INTO live_engine_matches VALUES($1,$2,$3)',[String(match.id),match,revision]);
+     for(let i=0;i<8;i++){
+       const capturedAt=new Date(Date.parse(revision)-i*65_000).toISOString();
+       const corners={home:3-i%3,away:4,total:7-i%3};
+       const sample={capturedAt,minute:match.minute-i,minuteNumber:match.minute-i,homeScore:0,awayScore:0,
+         corners,shots:{home:8,away:6,total:14},quality:'verified',statsSource:'365scores'};
+       await tx.query('INSERT INTO live_engine_snapshots(event_key,captured_at,snapshot_data) VALUES($1,$2,$3)',[String(match.id),capturedAt,sample]);
+     }
+   }
+ });
+ const fetcher=vi.fn<(url:URL)=>Promise<Response>>();vi.stubGlobal('fetch',fetcher);
+ const req=new NextRequest('https://test.invalid/api/live/central?history=full');
+ const tick=async()=>{state.hydratedAt=0;context.hydration=[];return (await central(req)).json();};
+ state.hydratedRevision=undefined;
+ const first=await tick();
+ const [full, duplicate]=context.hydration;
+ expect(full.reused).toBe(false);expect(duplicate.reused).toBe(true);
+ expect(full.bytes).toBeGreaterThan(45_000);expect(duplicate.bytes).toBeLessThan(300);
+ const warm=await tick();
+ expect(context.hydration.every(x=>x.reused)).toBe(true);
+ expect(warm.matches).toEqual(first.matches);expect(warm.agent).toEqual(first.agent);
+ expect(first.matches).toHaveLength(25);expect(first.matches.every((m:any)=>m.engineHistory.length===8)).toBe(true);
+ console.info('Hydration review: serialized row bytes, full vs unchanged:',full.bytes,duplicate.bytes);
+ const slim=await (await central(new NextRequest('https://test.invalid/api/live/central?history=0'))).json();
+ expect(slim.matches.every((m:any)=>!('engineHistory' in m))).toBe(true);
+ expect(slim.matches.map((m:any)=>m.assessment)).toEqual(first.matches.map((m:any)=>m.assessment));
+ await db.query("UPDATE live_engine_control SET last_error='provider gap'");
+ expect((await tick()).collectionConfirmed).toBe(false);
+ expect(context.hydration.every(x=>x.reused)).toBe(true);
+ await db.query("UPDATE live_engine_control SET last_error=NULL");
+ state.hydratedValidUntil='2020-01-01T00:00:00.000Z';
+ await tick();expect(context.hydration[0].reused).toBe(false);
+ // A warm worker still asks the collector for the late fixture; a new revision
+ // after the write must reload instead of answering from the prior cache.
+ await db.query("UPDATE live_engine_control SET last_attempt_at=NOW()-INTERVAL '60 seconds'");
+ fetcher.mockResolvedValue(new Response(JSON.stringify({matches:[]})));
+ const collected=await tick();expect(collected.matches).toHaveLength(0);
+ expect(context.hydration.map(x=>x.reused)).toEqual([true,false]);
+ expect(new URL(fetcher.mock.calls[0][0]).searchParams.get('stoppageFinal')).toBe('600');
+ fetcher.mockClear();
+ await db.query("UPDATE live_engine_control SET last_success_at=NOW(),source_status=$1",[{revision:2}]);
+ const newer=await tick();expect(context.hydration[0].reused).toBe(false);
+ expect(newer.matches).toHaveLength(0);expect(newer.sourceStatus).toEqual({revision:2});
+ expect(fetcher).not.toHaveBeenCalled();
+},30000);
