@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, it, expect, vi } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { CornerAgent } from '@/components/CornerAgent';
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it('shows the known minute and team in the red-card alert and retains the filter', async () => {
@@ -39,7 +39,7 @@ it('keeps old event counts out of the forecast and separates aggregate time', as
    ],
  }))));
  render(<CornerAgent/>);
- expect(await screen.findByText('Previsão de acréscimos e paradas')).toBeVisible();
+ expect(await screen.findByText('Ver motivos e detalhes dos acréscimos')).toBeVisible();
  expect(screen.getByText(/26′ · Substituição · Duração não confirmada/)).toBeTruthy();
  expect(screen.getByText('Tempo total sem bola em jogo: 11,5 min')).toBeTruthy();
  expect(screen.getByText('Tempo total sem bola em jogo: Não informado')).toBeTruthy();
@@ -56,8 +56,40 @@ it('shows the historical range and observed values separately', async () => {
     addedTimeForecast:{half:'secondHalf',target:'played',from:4,to:7,training:20,validated:10,withinRange:8}},
  ]})));
  render(<CornerAgent/>);
- expect(await screen.findByText(/Previsão de acréscimos e paradas · \+4 min a \+7 min/)).toBeVisible();
+ const glance = await screen.findByRole('region',{name:'Acréscimos'});
+ expect(within(glance).getByText('+4 min a +7 min')).toBeVisible();
+ expect(within(glance).getByText('Estimativa até o apito · 2º tempo')).toBeVisible();
+ expect(glance.closest('details')).toBeNull();
  expect(screen.getByText('Acréscimo oficial: +8 min (Sofascore)')).toBeTruthy();
  expect(screen.getByText('Acréscimo jogado até o apito: +10 min (365Scores)')).toBeTruthy();
  expect(screen.getByText(/8 de 10 jogos ficaram nessa faixa/)).toBeTruthy();
+});
+
+it('shows forecast, official announcement and missing data on the cards without opening details', async () => {
+ const time=new Date().toISOString();
+ const old=new Date(Date.now()-95_000).toISOString();
+ const base={minute:85,awayTeam:{name:'Visitante',score:0},observedAt:time};
+ const forecast={half:'secondHalf',target:'announced',from:4,to:6,training:20,validated:10,withinRange:8};
+ vi.stubGlobal('fetch',vi.fn(async()=>Response.json({lastUpdated:time,collectionConfirmed:true,persistenceConfirmed:true,matches:[
+  {...base,id:1,homeTeam:{name:'Previsão FC',score:0},addedTimeForecast:forecast,
+    stoppageSignals:{secondHalf:{events:[{timeline:'79′',reason:'Atendimento médico',category:'medical'}]}}},
+  {...base,id:2,homeTeam:{name:'Placa FC',score:0},addedTime:{secondHalf:{announced:{minutes:3,source:'Fonte autorizada'}}},addedTimeForecast:forecast},
+  {...base,id:3,homeTeam:{name:'Sem histórico FC',score:0},addedTimeForecast:{...forecast,half:'firstHalf'}},
+  {...base,id:4,homeTeam:{name:'Atrasado FC',score:0},observedAt:old,addedTimeForecast:forecast},
+ ]})));
+ render(<CornerAgent/>);
+ await screen.findByRole('heading',{name:/Previsão FC/});
+ const panel=(name:string)=>within(screen.getByRole('heading',{name:new RegExp(name)}).closest('article')!);
+ const predicted=panel('Previsão FC');
+ const glance=within(predicted.getByRole('region',{name:'Acréscimos'}));
+ expect(glance.getByText('+4 min a +6 min')).toBeVisible();
+ expect(glance.getByText('Previsão · 2º tempo')).toBeVisible();
+ expect(glance.queryByText(/Atendimento médico/)).toBeNull();
+ const detail=predicted.getByText('Ver motivos e detalhes dos acréscimos').closest('details')!;
+ expect(detail.open).toBe(false);
+ expect(detail).toHaveTextContent('Atendimento médico');
+ expect(panel('Placa FC').getByText('Anunciado · 2º tempo')).toBeVisible();
+ expect(panel('Sem histórico FC').getByText('Dados insuficientes · 2º tempo')).toBeVisible();
+ expect(panel('Atrasado FC').getByText('Dados ao vivo indisponíveis')).toBeVisible();
+ expect(screen.getByText(/1 com previsão de acréscimos/)).toBeVisible();
 });
