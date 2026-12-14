@@ -10,13 +10,20 @@ function displayAddedMinutes(value:number) { return `+${value} min`; }
 function forecastText(forecast: NonNullable<AgentMatch['addedTimeForecast']>) {
   return `${displayAddedMinutes(forecast.from)} a ${displayAddedMinutes(forecast.to)}`;
 }
-function currentStoppageSummary(match:AgentMatch) {
-  const half = matchHalf(match.statusText,match.minute);
-  if (!half) return '';
+function addedTimeAtGlance(match: AgentMatch, current: boolean) {
+  if (!current) return { kind: 'pending', label: 'Dados ao vivo indisponíveis', value: null } as const;
+  const half = matchHalf(match.statusText, match.minute);
+  if (!half) return { kind: 'pending', label: 'Fora do tempo regulamentar', value: null } as const;
+  const period = half === 'firstHalf' ? '1º tempo' : '2º tempo';
   const official = match.addedTime?.[half]?.announced;
-  if (official) return ` · ${displayAddedMinutes(official.minutes)} anunciados`;
+  if (official) return { kind: 'official', label: `Anunciado · ${period}`, value: displayAddedMinutes(official.minutes) } as const;
   const forecast = match.addedTimeForecast;
-  return forecast?.half===half ? ` · ${forecastText(forecast)} (faixa histórica de ${forecast.target==='announced' ? 'anúncios' : 'tempo jogado'})` : '';
+  if (forecast?.half === half) return {
+    kind: forecast.target === 'announced' ? 'forecast' : 'played-range',
+    label: forecast.target === 'announced' ? `Previsão · ${period}` : `Estimativa até o apito · ${period}`,
+    value: forecastText(forecast),
+  } as const;
+  return { kind: 'pending', label: `Dados insuficientes · ${period}`, value: null } as const;
 }
 export function CornerAgent() {
   const [feed, setFeed] = useState<Feed>({ matches: [] });
@@ -56,6 +63,7 @@ export function CornerAgent() {
     `${match.homeTeam.name} ${match.awayTeam.name} ${match.competition}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()) &&
     (filter === 'todos' || (filter === 'expulsoes' ? agent.hasRedCard : agent.decision === 'OPORTUNIDADE')));
   const stats = ranked.filter(row => row.agent.score !== null).length;
+  const forecastCount = ranked.filter(({match, agent}) => addedTimeAtGlance(match, agent.current).kind === 'forecast').length;
   return <main className="mx-auto max-w-5xl space-y-6 p-4 sm:p-6">
     <header className="rounded-2xl border bg-card p-5">
       <p className="text-sm font-semibold text-primary">IA Cantos · Agente de escanteios</p>
@@ -63,7 +71,7 @@ export function CornerAgent() {
       <p className="mt-2 text-sm text-muted-foreground">Observa as fontes, avalia o histórico e destaca sinais de escanteios e expulsões. Avaliação automática por regras; força do sinal não é probabilidade calibrada.</p>
       <div className="mt-4 flex flex-wrap items-center gap-3 text-sm" role="status">
         <strong>{loading ? 'Conectando…' : healthy ? 'Monitoramento atualizado' : 'Aguardando dados confiáveis'}</strong>
-        <span>{feed.matches.length} jogos disponíveis · {stats} com avaliação pronta</span>
+        <span>{feed.matches.length} jogos disponíveis · {stats} com avaliação pronta · {forecastCount} com previsão de acréscimos</span>
         <button className="rounded-lg border px-3 py-2" onClick={() => refresh.current()}>Atualizar</button>
       </div>
       {feed.lastUpdated && <p className="mt-2 text-xs text-muted-foreground">Última coleta: {new Date(feed.lastUpdated).toLocaleTimeString('pt-BR')}</p>}
@@ -76,10 +84,17 @@ export function CornerAgent() {
     </section>
     {!loading && rows.length === 0 && <p className="rounded-xl border p-6">{healthy ? 'Nenhum jogo disponível para este filtro.' : 'Sem jogos confirmados nesta coleta. Isso não confirma ausência de partidas ao vivo.'}</p>}
     <section className="grid gap-4 md:grid-cols-2" aria-label="Jogos monitorados">
-      {rows.map(({ match, agent }) => <article key={agent.key} className="rounded-2xl border bg-card p-5">
+      {rows.map(({ match, agent }) => {
+        const added = addedTimeAtGlance(match, agent.current);
+        return <article key={agent.key} className="rounded-2xl border bg-card p-5">
         <p className="text-xs text-muted-foreground">{match.competition ?? 'Competição não informada'} · {String(match.minute)}′</p>
         <h2 className="mt-2 text-lg font-bold">{match.homeTeam.name} × {match.awayTeam.name}</h2>
         <p className="mt-1">{match.homeTeam.score}–{match.awayTeam.score} · Escanteios: {agent.current ? match.corners?.total ?? 'Não informado' : 'Leitura atrasada'}</p>
+        <section aria-label="Acréscimos" className="mt-3 rounded-lg border bg-background px-3 py-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Acréscimos</p>
+          {added.value !== null && <p className="text-lg font-bold tabular-nums">{added.value}</p>}
+          <p className="text-sm text-muted-foreground">{added.label}</p>
+        </section>
         {agent.hasRedCard && <div className="mt-3 rounded-lg border border-red-500 p-3 font-semibold text-red-500" role="alert">
           <p>Expulsão informada{agent.redCards && <> · {match.homeTeam.name}: {agent.redCards.home ?? '?'} · {match.awayTeam.name}: {agent.redCards.away ?? '?'}</>}</p>
           {agent.dismissals.length
@@ -89,7 +104,7 @@ export function CornerAgent() {
         <div className="mt-4 rounded-lg border p-3"><strong>{agent.decision === 'OPORTUNIDADE' ? 'Sinal de escanteio' : agent.decision === 'COLETANDO' ? 'Coletando dados' : agent.decision === 'EVITAR' ? 'Sem sinal favorável' : 'Acompanhando'}</strong>
           {agent.score !== null && <span> · Força {agent.score}/100</span>}<p className="mt-2 text-sm text-muted-foreground">{agent.explanation}</p>
         </div>
-        <details className="mt-4"><summary className="cursor-pointer font-semibold">Previsão de acréscimos e paradas{agent.current ? currentStoppageSummary(match) : null}</summary>
+        <details className="mt-4"><summary className="cursor-pointer font-semibold">Ver motivos e detalhes dos acréscimos</summary>
           {!agent.current && <p className="mt-2 text-sm text-amber-500">Dados históricos; aguardando atualização.</p>}
           {(['firstHalf', 'secondHalf'] as const).map((half, index) => {
             const period = match.periodStoppage?.[half] ?? match.stoppage?.periods?.[half];
@@ -119,7 +134,7 @@ export function CornerAgent() {
           })}
         </details>
         <p className="mt-3 text-xs text-muted-foreground">Fonte das estatísticas: {match.statsSource ?? 'não disponível'}. Expulsões são contexto, não garantia de escanteio.</p>
-      </article>)}
+      </article>; })}
     </section>
   </main>;
 }
