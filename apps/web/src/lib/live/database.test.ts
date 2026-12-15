@@ -303,3 +303,35 @@ it('does not let a delayed full read overwrite a newer committed hydration',asyn
  expect(delayed.sourceStatus).toEqual({id:902});
  expect(provider).not.toHaveBeenCalled();
 },30000);
+
+it('does not let a delayed outage fallback replace a recovered persisted batch',async()=>{
+ const db=context.db,state=(globalThis as any).__cornerGptLiveEngine;
+ const at=new Date().toISOString();
+ await db.query('DELETE FROM live_engine_matches');
+ const actual={id:911,minute:80,source:'365scores',sourceIds:{scores365:911},observedAt:at,
+   statsObservedAt:at,homeTeam:{name:'Casa',score:0},awayTeam:{name:'Fora',score:1}};
+ await db.query('INSERT INTO live_engine_matches VALUES($1,$2,$3)',['911',actual,at]);
+ await db.query("UPDATE live_engine_control SET last_success_at=$1,last_attempt_at=NOW(),last_error=NULL",[at]);
+ const req=new NextRequest('https://test.invalid/api/live/central');
+ const tick=async()=>{state.hydratedAt=0;return (await central(req)).json();};
+ const warm=await tick();
+ expect(warm.matches[0].id).toBe(911);
+ let entered!:()=>void;let release!:()=>void;
+ const fetching=new Promise<void>(resolve=>{entered=resolve;});
+ const delayed=new Promise<void>(resolve=>{release=resolve;});
+ const provider=vi.fn(async()=>{entered();await delayed;return Response.json({matches:[{...actual,id:912,sourceIds:{scores365:912}}]});});
+ vi.stubGlobal('fetch',provider);
+ state.degradedReadAt=0;context.blockHydration=true;
+ const pending=tick();
+ try{
+  await fetching;
+  context.blockHydration=false;
+  const recovered=await tick();
+  expect(recovered.collectionConfirmed).toBe(true);
+  expect(recovered.matches[0].id).toBe(911);
+ }finally{context.blockHydration=false;release();}
+ const resolved=await pending;
+ expect(resolved.matches[0].id).toBe(911);
+ expect(resolved.collectionConfirmed).toBe(true);
+ expect(provider).toHaveBeenCalledTimes(1);
+},30000);

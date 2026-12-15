@@ -272,8 +272,19 @@ export async function GET(request:NextRequest){
   let databaseUnavailable=false;
   try{await hydrate();}catch(error){databaseUnavailable=true;state.persisted=false;state.collectionError=error instanceof Error?error.message:'Banco indisponível';}
   if(databaseUnavailable&&Date.now()-(state.degradedReadAt??0)>25_000){
-    state.degradedReadAt=Date.now();
-    try{const r=await fetch(new URL('/api/live/corners-fast',request.nextUrl.origin),{cache:'no-store',signal:AbortSignal.timeout(25_000)});if(r.ok){const p=await r.json();state.matches=p.matches??[];state.history={};state.hydratedRevision=undefined;}}catch{}
+    const fallbackAt=Date.now(), historyAtFallback=state.history;
+    state.degradedReadAt=fallbackAt;
+    try{
+      const r=await fetch(new URL('/api/live/corners-fast',request.nextUrl.origin),{cache:'no-store',signal:AbortSignal.timeout(25_000)});
+      if(r.ok){
+        const p=await r.json();
+        // A source-only response cannot overwrite a recovered persisted batch
+        // or a newer fallback while the provider request was in flight.
+        if(!state.persisted && state.history===historyAtFallback && state.degradedReadAt===fallbackAt){
+          state.matches=p.matches??[];state.history={};state.hydratedRevision=undefined;
+        }
+      }
+    }catch{}
   }
   const updated=Date.parse(state.updatedAt??'');
   if(!databaseUnavailable&&(!Number.isFinite(updated)||Date.now()-updated>=REFRESH_MAX_AGE_MS)){
