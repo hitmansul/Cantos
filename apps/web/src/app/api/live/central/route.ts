@@ -118,12 +118,18 @@ async function hydrate(force = false): Promise<void> {
       ) s),'[]'::jsonb))) FROM live_engine_matches m
       WHERE m.updated_at>NOW()-INTERVAL '15 minutes' AND m.updated_at>=COALESCE(c.last_success_at,'-infinity'::timestamptz)), '[]'::jsonb) END AS matches
     FROM live_engine_control c WHERE id=1`;
+  const receivedRevision = row?.last_success_at ? new Date(row.last_success_at).toISOString() : null;
+  if (historyAtStart !== state.history && state.updatedAt &&
+      (!receivedRevision || receivedRevision < state.updatedAt)) {
+    // A delayed SELECT from an older commit must not roll back the shared state.
+    return;
+  }
   if (row?.matches === null && historyAtStart !== state.history) {
     // Another request replaced the cache while this statement was in flight.
     state.hydratedRevision=undefined;
     return hydrate(true);
   }
-  state.updatedAt=row?.last_success_at?new Date(row.last_success_at).toISOString():null;
+  state.updatedAt=receivedRevision;
   if (row?.matches !== null) {
     const history: Record<string, Snapshot[]> = {};
     const matches: LiveMatch[] = (row?.matches ?? []).map((item: {event_key:string;match_data:LiveMatch;history:Snapshot[]}) => {

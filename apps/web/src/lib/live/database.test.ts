@@ -1,13 +1,18 @@
 // @vitest-environment node
 import { beforeAll,afterAll,it,expect,vi } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
-const context=vi.hoisted(()=>({db:null as unknown as import('@electric-sql/pglite').PGlite, hydration:[] as Array<{bytes:number;reused:boolean}>}));
+const context=vi.hoisted(()=>({db:null as unknown as import('@electric-sql/pglite').PGlite, blockHydration:false, afterFullRead:null as null | (()=>Promise<void>), hydration:[] as Array<{bytes:number;reused:boolean}>}));
 vi.mock('@/app/api/utils/sql',()=>{
  const statement=(strings:TemplateStringsArray,params:unknown[])=>({text:strings.reduce((out,s,i)=>out+(i?'$'+i:'')+s,''),params});
- const sql=Object.assign(async(strings:TemplateStringsArray,...params:unknown[])=>{const q=statement(strings,params);const rows=(await context.db.query(q.text,q.params)).rows;
+ const sql=Object.assign(async(strings:TemplateStringsArray,...params:unknown[])=>{const q=statement(strings,params);
+ if(context.blockHydration&&q.text.includes('AS matches\n    FROM live_engine_control')) throw Error('Mock data transfer quota reached');
+ const rows=(await context.db.query(q.text,q.params)).rows;
  if(q.text.includes('AS matches\n    FROM live_engine_control')) context.hydration.push({
   bytes:Buffer.byteLength(JSON.stringify(rows)),reused:(rows[0] as {matches?:unknown})?.matches===null,
  });
+ if(q.text.includes('AS matches\n    FROM live_engine_control') && (rows[0] as {matches?:unknown})?.matches!==null && context.afterFullRead){
+  const delay=context.afterFullRead;context.afterFullRead=null;await delay();
+ }
  return rows;},
  {transaction:async(build:Function)=>context.db.transaction(async tx=>{const queries=build((s:TemplateStringsArray,...p:unknown[])=>statement(s,p));const results=[];for(const q of queries)results.push((await tx.query(q.text,q.params)).rows);return results;})});
  return{default:sql,liveSql:sql,liveAuxSql:sql,isQuotaError:()=>false};
@@ -185,6 +190,30 @@ it('reduces hydration bytes on the same committed batch without dropping histori
  expect(warm.matches).toEqual(first.matches);expect(warm.agent).toEqual(first.agent);
  expect(first.matches).toHaveLength(25);expect(first.matches.every((m:any)=>m.engineHistory.length===8)).toBe(true);
  console.info('Hydration review: serialized row bytes, full vs unchanged:',full.bytes,duplicate.bytes);
+ // Compare warm requests with forced full payloads on the same isolated data.
+ // Refresh the fixture lease before the loop so the benchmark performs no collection.
+ let plainBytes=0,reusedBytes=0,reusedQueries=0,plainQueries=0;
+ await db.query("UPDATE live_engine_control SET last_attempt_at=NOW()");
+ for(let i=0;i<6;i++){
+  const nowWarm=await tick();
+  expect(nowWarm.matches).toEqual(first.matches);expect(nowWarm.agent).toEqual(first.agent);
+  reusedBytes+=context.hydration.reduce((n,row)=>n+row.bytes,0);
+  reusedQueries+=context.hydration.length;
+ }
+ for(let i=0;i<6;i++){
+  state.hydratedRevision=undefined;
+  const forceFull=await tick();
+  expect(forceFull.matches).toEqual(first.matches);expect(forceFull.agent).toEqual(first.agent);
+  // The cache write from the first SELECT enables a second metadata read; use
+  // the full SELECT size for each query to model the pre-optimization route.
+  expect(context.hydration[0].reused).toBe(false);
+  plainBytes+=context.hydration.length*context.hydration[0].bytes;
+  plainQueries+=context.hydration.length;
+ }
+ expect(reusedQueries).toBeGreaterThanOrEqual(6);expect(reusedQueries).toBe(plainQueries);
+ expect(reusedBytes).toBeLessThan(plainBytes/100);
+ expect(fetcher).not.toHaveBeenCalled();
+ console.info('Hydration review: six warm requests, query count and modeled full vs cached bytes:',reusedQueries,plainBytes,reusedBytes);
  const slim=await (await central(new NextRequest('https://test.invalid/api/live/central?history=0'))).json();
  expect(slim.matches.every((m:any)=>!('engineHistory' in m))).toBe(true);
  expect(slim.matches.map((m:any)=>m.assessment)).toEqual(first.matches.map((m:any)=>m.assessment));
@@ -206,4 +235,71 @@ it('reduces hydration bytes on the same committed batch without dropping histori
  const newer=await tick();expect(context.hydration[0].reused).toBe(false);
  expect(newer.matches).toHaveLength(0);expect(newer.sourceStatus).toEqual({revision:2});
  expect(fetcher).not.toHaveBeenCalled();
+},30000);
+
+it('reloads the real committed revision after a quota fallback replaced its in-memory matches',async()=>{
+ const db=context.db,state=(globalThis as any).__cornerGptLiveEngine;
+ const now=new Date().toISOString();
+ await db.query('DELETE FROM live_engine_matches');
+ await db.query('UPDATE live_engine_control SET last_success_at=$1,last_attempt_at=NOW(),last_error=NULL',[now]);
+ const actual={id:888,minute:73,source:'365scores',sourceIds:{scores365:888},
+  observedAt:now,statsObservedAt:now,homeTeam:{name:'Casa',score:0},awayTeam:{name:'Fora',score:1}};
+ await db.query('INSERT INTO live_engine_matches VALUES($1,$2,$3)',['888',actual,now]);
+ const fetcher=vi.fn(async()=>new Response(JSON.stringify({matches:[{...actual,id:999,sourceIds:{scores365:999},
+  liveStats:[{label:'red cards',home:'1',away:'0'}]}]})));
+ vi.stubGlobal('fetch',fetcher);
+ const req=new NextRequest('https://test.invalid/api/live/central');
+ const tick=async()=>{state.hydratedAt=0;context.hydration=[];return (await central(req)).json();};
+ const warm=await tick();
+ expect(warm.collectionConfirmed).toBe(true);expect(warm.matches[0].id).toBe(888);
+ state.degradedReadAt=0;
+ try{
+  context.blockHydration=true;
+  const outage=await tick();
+  expect(outage.matches[0].id).toBe(999);
+  expect(outage.persistenceConfirmed).toBe(false);
+  expect(outage.agent.matches[0]).toMatchObject({current:false,hasRedCard:false,decision:'COLETANDO'});
+  expect(fetcher).toHaveBeenCalledTimes(1);
+ }finally{context.blockHydration=false;}
+ const recovered=await tick();
+ expect(recovered.collectionConfirmed).toBe(true);
+ expect(recovered.matches[0].id).toBe(888);
+ expect(context.hydration[0].reused).toBe(false);
+ const cached=await tick();
+ expect(cached.matches[0].id).toBe(888);
+ expect(context.hydration[0].reused).toBe(true);
+ expect(fetcher).toHaveBeenCalledTimes(1);
+},30000);
+
+it('does not let a delayed full read overwrite a newer committed hydration',async()=>{
+ const db=context.db,state=(globalThis as any).__cornerGptLiveEngine;
+ const prior=new Date(Date.now()-10_000).toISOString(),next=new Date().toISOString();
+ await db.query('DELETE FROM live_engine_matches');
+ const write=async(id:number,at:string)=>{
+  const match={id,minute:73,source:'365scores',sourceIds:{scores365:id},
+   observedAt:at,statsObservedAt:at,homeTeam:{name:'Casa',score:0},awayTeam:{name:'Fora',score:0}};
+  await db.transaction(async tx=>{
+   await tx.query('INSERT INTO live_engine_matches VALUES($1,$2,$3)',[String(id),match,at]);
+   await tx.query('UPDATE live_engine_control SET last_success_at=$1,last_attempt_at=NOW(),last_error=NULL,source_status=$2',[at,{id}]);
+  });
+ };
+ await write(901,prior);
+ state.hydratedAt=0;state.hydratedRevision=undefined;
+ const provider=vi.fn();vi.stubGlobal('fetch',provider);
+ const req=new NextRequest('https://test.invalid/api/live/central');
+ let seen!:()=>void;let release!:()=>void;
+ const started=new Promise<void>(resolve=>{seen=resolve;});
+ const hold=new Promise<void>(resolve=>{release=resolve;});
+ context.afterFullRead=()=>{seen();return hold;};
+ const pending=central(req);
+ try {
+  await started;
+  await write(902,next);
+  const newer=await(await central(req)).json();
+  expect(newer.matches.map((m:any)=>m.id)).toEqual([902]);
+ } finally { release(); }
+ const delayed=await(await pending).json();
+ expect(delayed.matches.map((m:any)=>m.id)).toEqual([902]);
+ expect(delayed.sourceStatus).toEqual({id:902});
+ expect(provider).not.toHaveBeenCalled();
 },30000);
