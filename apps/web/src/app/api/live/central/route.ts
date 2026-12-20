@@ -100,28 +100,69 @@ function dedupeLiveMatches(matches: LiveMatch[]) {
 function pair(home: number | null, away: number | null): Pair { return { home, away, total: home !== null && away !== null ? home + away : null }; }
 function statPair(match: LiveMatch, aliases: string[]): Pair { const row = (match.liveStats ?? []).find(item => { const names = [item.label ?? '', (item.key ?? '').replace(/^\d+:/, '')].map(normalize); return aliases.some(alias => names.includes(alias)); }); return pair(parseNumber(row?.home), parseNumber(row?.away)); }
 
-async function hydrate(force = false) {
+let pendingRead: Promise<void> | undefined;
+let confirmed: { stamp:string; history:State['history']; matches:LiveMatch[] } | undefined;
+async function hydrate(force = false): Promise<void> {
+  if (!force && pendingRead) return pendingRead;
+  // A forced read after commit must wait for an older read, then query again.
+  while (pendingRead) await pendingRead.catch(() => undefined);
+  pendingRead = readCycle(force);
+  try { await pendingRead; }
+  catch (error) { confirmed = undefined; throw error; }
+  finally { pendingRead = undefined; }
+}
+
+async function readCycle(force:boolean) {
   if (!force && Date.now() - state.hydratedAt < HYDRATE_MAX_AGE_MS) return;
   await ensureSchema();
+  const prior = state.persisted && !state.collectionError && confirmed &&
+    confirmed.history === state.history && confirmed.matches === state.matches &&
+    confirmed.stamp === state.updatedAt && Date.now()-Date.parse(confirmed.stamp)<90_000
+    ? confirmed : undefined;
+  const stamp = prior?.stamp ?? null;
+  const keys = JSON.stringify(Object.keys(prior?.history ?? {}));
+  // The writer commits snapshots and last_success_at with the same timestamp.
   // One statement and one database snapshot: metadata, fixtures and histories cannot cross collection cycles.
   const [row] = await sql`SELECT c.last_success_at,c.last_error,c.source_status,
+    NOW()-INTERVAL '12 minutes' AS cutoff,
+    CASE WHEN c.last_success_at=${stamp}::timestamptz AND c.last_error IS NULL
+      AND c.last_success_at>NOW()-INTERVAL '90 seconds' THEN NULL ELSE
     COALESCE((SELECT jsonb_agg(jsonb_build_object('event_key',m.event_key,'match_data',m.match_data,
       'history',COALESCE((SELECT jsonb_agg(s.snapshot_data ORDER BY s.captured_at) FROM (
         SELECT snapshot_data,captured_at FROM live_engine_snapshots WHERE event_key=m.event_key
-        AND captured_at>NOW()-INTERVAL '12 minutes' ORDER BY captured_at DESC LIMIT 120
+        AND captured_at>NOW()-INTERVAL '12 minutes'
+        AND captured_at>CASE WHEN c.last_success_at>${stamp}::timestamptz
+          AND c.last_error IS NULL AND jsonb_exists(${keys}::jsonb,m.event_key)
+          THEN ${stamp}::timestamptz ELSE '-infinity'::timestamptz END
+        ORDER BY captured_at DESC LIMIT 120
       ) s),'[]'::jsonb))) FROM live_engine_matches m
-      WHERE m.updated_at>NOW()-INTERVAL '15 minutes' AND m.updated_at>=COALESCE(c.last_success_at,'-infinity'::timestamptz)), '[]'::jsonb) AS matches
+      WHERE m.updated_at>NOW()-INTERVAL '15 minutes' AND m.updated_at>=COALESCE(c.last_success_at,'-infinity'::timestamptz)), '[]'::jsonb) END AS matches
     FROM live_engine_control c WHERE id=1`;
-  const history: Record<string, Snapshot[]> = {};
+  const history: Record<string, Snapshot[]> = Object.create(null);
+  const cutoff = Date.parse(row?.cutoff);
+  const delta = prior && row?.last_error == null && Date.parse(row?.last_success_at)>Date.parse(prior.stamp);
+  if (prior && row?.matches === null) {
+    for (const [key, items] of Object.entries(prior.history)) {
+      history[key] = items.filter(item => Date.parse(item.capturedAt)>cutoff);
+    }
+  }
   const matches: LiveMatch[] = (row?.matches ?? []).map((item: {event_key:string;match_data:LiveMatch;history:Snapshot[]}) => {
-    history[item.event_key]=item.history;
+    const previous = delta && prior ? prior.history[item.event_key] : undefined;
+    history[item.event_key] = previous
+      ? mergeHistories([previous.filter(s => Date.parse(s.capturedAt)>cutoff),item.history])
+      : item.history;
     return {...item.match_data,eventKey:item.event_key};
   });
-  state.history=history; state.matches=dedupeLiveMatches(matches);
+  state.history=history; state.matches=prior && row?.matches === null ? prior.matches : dedupeLiveMatches(matches);
   state.updatedAt=row?.last_success_at?new Date(row.last_success_at).toISOString():null;
   state.collectionError=row?.last_error??undefined;
   state.persisted=Boolean(state.updatedAt)&&!state.collectionError;
   state.sourceStatus=row?.source_status; state.hydratedAt=Date.now();
+  confirmed = state.updatedAt && state.persisted ? {stamp:state.updatedAt,history,matches:state.matches} : undefined;
+  if (process.env.LIVE_EGRESS_METRICS === '1') {
+    console.info('live.central.read', {mode:row?.matches===null?'reuse':delta?'delta':'full',
+      jsonBytes:Buffer.byteLength(JSON.stringify(row ?? null)), matches:state.matches.length});
+  }
 }
 
 function snapshot(match: LiveMatch, capturedAt: string): Snapshot {
